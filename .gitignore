@@ -1,0 +1,71 @@
+# ===================================
+# Python
+# ===================================
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+
+# PyInstaller
+*.manifest
+*.spec
+
+# Virtual environments
+venv/
+env/
+ENV/
+.venv
+
+# ===================================
+# VS Code and Jupyter Notebooks
+# ===================================
+.vscode/
+*.code-workspace
+
+.ipynb_checkpoints/
+*.ipynb
+
+# ===================================
+# Operating System
+# ===================================
+
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+*~
+.directory
+
+# ===================================
+# Project-Specific: Logs, Data, and Tests
+# ===================================
+log/checkpoints/*
+log/logfiles/*
+log/results/*
+
+!log/checkpoints/.gitkeep
+!log/logfiles/.gitkeep
+!log/results/.gitkeep
+
+data/*
+<<<<<<< HEAD
+!data/*.sh
+=======
+>>>>>>> origin/master
+!data/*.md
+
+test/
+
+# ===================================
+# Miscellaneous
+# ===================================
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
