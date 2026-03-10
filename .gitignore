@@ -52,8 +52,7 @@ log/results/*
 !log/results/.gitkeep
 
 data/*
-<<<<<<< HEAD
-!data/*.sh
+NOTES.md
 =======
 >>>>>>> origin/master
 !data/*.md
