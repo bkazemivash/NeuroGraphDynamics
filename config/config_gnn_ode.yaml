@@ -1,0 +1,82 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Brain Dynamics Classifier — Scenario 1 (Neural ODE)
+# ─────────────────────────────────────────────────────────────────────────────
+
+
+EXPERIMENT:
+  tag:           BDC_ODE_E1          # experiment identifier — used for
+                                     # checkpoint and log subdirectory names
+  save_model:    True                # save best checkpoint (by val loss)
+  use_wandb:     False               # set True to enable WandB logging
+  wandb_project: brain-dynamics-ode  # WandB project name (if use_wandb=True)
+
+# --- Dataset ----------------------------------------------------
+# Passed as **kwargs to DynamicFunctionalConnectivityDataset
+DATASET:
+  root_dir:        null    # root prefix for File_Path column; null = absolute
+  normalize_age:   True    # normalise age to [0, 1]
+  max_timepoints:  147     # truncate to emotion task length (shortest HCP task)
+                           # ensures scalar trajectory features are comparable
+                           # across all 8 classes — set null for single-task
+
+# --- Model ------------------------------------------------------
+# Passed as **kwargs to BrainDynamicsModel
+MODEL:
+  engine:            ode    # 'ode' = Scenario 1 | 'sde' = Scenario 2
+
+  # Data dimensions
+  n_rois:            100    # number of brain ROIs (parcellation nodes)
+  z_dim:             128    # GNN output / latent state dimension
+  n_classes:         8      # 7 HCP tasks + rest
+
+  # Spatial GNN encoder
+  gnn_hidden_dim:    64     # GATv2 hidden width
+  gnn_layers:        3      # number of GAT layers
+  gnn_heads:         4      # attention heads per GAT layer
+  gnn_dropout:       0.1    # GAT dropout
+  gnn_edge_threshold: null  # prune |FC| edges below this value; null = keep all
+  gnn_chunk_size:    384    # temporal chunk size for graph construction
+                            # reduce if OOM during GNN forward pass
+
+  # Z0 encoder  (z_gnn[:, 0] → initial condition z0)
+  z0_hidden_dim:     128
+  z0_depth:          2
+
+  # ODE trajectory integrator
+  de_hidden_dim:     256    # dynamics MLP hidden width
+  de_depth:          2      # dynamics MLP depth
+  de_augment_time:   False  # True = time-conditioned AugmentedODEFunc
+  de_use_adjoint:    True   # adjoint gradient (memory-efficient backprop)
+  de_method:         dopri5 # ODE solver: dopri5 | euler | rk4 | midpoint
+  de_sde_method:     euler  # unused for ODE engine — kept for config symmetry
+  de_sde_dt:         0.05   # unused for ODE engine
+  de_sde_samples:    1      # unused for ODE engine
+
+  # Trajectory feature extractor
+  feat_hidden_dim:   256    # state stream MLP hidden width
+  feat_depth:        2      # state stream MLP depth
+
+  # MLP classifier
+  clf_hidden_dim:    256
+  clf_depth:         2
+  clf_dropout:       0.3
+
+# --- Training -----------------------------------------------------
+TRAIN:
+  epochs:        100
+  batch_size:    16
+  workers:       4
+  use_amp:       True       # mixed precision (float16); disable if instability
+
+  # Optimiser (AdamW)
+  base_lr:       2.0e-2
+  weight_decay:  1.0e-3
+
+  # Scheduler (CosineAnnealingWarmRestarts)
+  step_lr:       50         # T_0: restart period in epochs; doubles each restart
+
+  # Loss weights
+  lambda_con:    0.1        # supervised contrastive loss weight
+  lambda_fit:    0.1        # trajectory fit loss weight
+  lambda_kl:     0.0        # KL diffusion weight (unused for ODE — set 0.0)
+  temperature:   0.07       # NT-Xent contrastive temperature
