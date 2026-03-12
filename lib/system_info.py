@@ -55,6 +55,7 @@ class SystemMetrics:
     cpu: Dict[str, Any]
     memory: Dict[str, str]
     disk: Dict[str, float]
+    cuda_visible: Optional[str] = None
 
 
 class _GPUStrategy(ABC):
@@ -167,6 +168,7 @@ class SystemInfoCollector:
             cpu        = self._cpu(),
             memory     = self._memory(),
             disk       = self._disk(),
+            cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES"),
         )
 
     def _cpu(self) -> Dict[str, Any]:
@@ -252,6 +254,8 @@ class SystemInfoFormatter:
             row("Disk Total/Used/Free",
                 f"{disk['total_gb']:.2f} / {disk['used_gb']:.2f}"
                 f" / {disk['free_gb']:.2f} GB"),
+            *([ row("CUDA_VISIBLE_DEVS", metrics.cuda_visible) ]
+              if metrics.cuda_visible is not None else []),
         ]
 
         if gpus:
