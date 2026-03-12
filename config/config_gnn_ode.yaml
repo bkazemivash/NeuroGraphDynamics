@@ -69,8 +69,8 @@ TRAIN:
   use_amp:       True       # mixed precision (float16); disable if instability
 
   # Optimiser (AdamW)
-  base_lr:       2.0e-2
-  weight_decay:  1.0e-3
+  base_lr:       2.0e-4
+  weight_decay:  1.0e-4
 
   # Scheduler (CosineAnnealingWarmRestarts)
   step_lr:       50         # T_0: restart period in epochs; doubles each restart
