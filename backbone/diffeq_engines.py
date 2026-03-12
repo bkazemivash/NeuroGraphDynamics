@@ -33,7 +33,7 @@ import torch.nn.functional as F
 from typing import Optional
 
 from torchdiffeq import odeint, odeint_adjoint
-from blocks import MLP
+from .blocks import MLP
 import torchsde
 
 
