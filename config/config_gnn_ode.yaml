@@ -66,7 +66,7 @@ TRAIN:
   epochs:        100
   batch_size:    16
   workers:       4
-  use_amp:       True       # mixed precision (float16); disable if instability
+  use_amp:       False      # mixed precision (float16); disable if instability
 
   # Optimiser (AdamW)
   base_lr:       2.0e-4
