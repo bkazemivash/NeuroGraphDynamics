@@ -177,7 +177,9 @@ class NeuralODE(nn.Module):
         else:
             raise ValueError(f"Expected (B,D) or (B,T,D), got {z.shape}")
 
-        t = t_span if t_span is not None else torch.linspace(0, 1, T_out, device=z.device)
+        z0 = z0.float()
+        t = (t_span if t_span is not None
+             else torch.linspace(0, 1, T_out, device=z0.device, dtype=torch.float32))
 
         # torchdiffeq handles the full batch — output: (T, B, D)
         traj = self._solver()(
