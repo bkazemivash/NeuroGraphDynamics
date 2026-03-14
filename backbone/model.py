@@ -61,6 +61,7 @@ class ModelOutput:
     z_pool:    torch.Tensor
     z_gnn:     torch.Tensor
     z_traj:    torch.Tensor
+    z_gnn_pool: torch.Tensor
     diffusion: Optional[torch.Tensor] = None
 
 
@@ -352,6 +353,12 @@ class BrainDynamicsModel(nn.Module):
             depth=feat_depth,
         )
 
+        self.con_projector = nn.Sequential(
+            nn.Linear(z_dim, z_dim),
+            nn.ReLU(),
+            nn.Linear(z_dim, z_dim // 2),
+        )
+
         self.classifier = MLP(
             in_dim=z_dim,
             hidden_dim=clf_hidden_dim,
@@ -391,6 +398,7 @@ class BrainDynamicsModel(nn.Module):
 
         # Feature extraction: geometric features from trajectory
         z_pool = self.feat_extractor(z_traj)        # (B, D)
+        z_gnn_pool = self.con_projector(z_gnn.mean(dim=1))   # (B, D//2)
 
         # Classification
         logits = self.classifier(z_pool)            # (B, n_classes)
@@ -398,6 +406,7 @@ class BrainDynamicsModel(nn.Module):
         return ModelOutput(
             logits=logits,
             z_pool=z_pool,
+            z_gnn_pool=z_gnn_pool,
             z_gnn=z_gnn,
             z_traj=z_traj,
             diffusion=diffusion,
