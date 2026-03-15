@@ -4,7 +4,7 @@
 
 
 EXPERIMENT:
-  tag:           BDC_ODE_E100        # experiment identifier — used for
+  tag:           BDC_ODE_E101        # experiment identifier — used for
                                      # checkpoint and log subdirectory names
   save_model:    True                # save best checkpoint (by val loss)
   use_wandb:     False               # set True to enable WandB logging
@@ -33,7 +33,7 @@ MODEL:
   gnn_hidden_dim:    128    # GATv2 hidden width (was 64)
   gnn_layers:        4      # number of GAT layers
   gnn_heads:         4      # attention heads per GAT layer
-  gnn_dropout:       0.3    # GAT dropout
+  gnn_dropout:       0.4    # GAT dropout
   gnn_edge_threshold: 0.2   # prune |FC| edges below this value; null = keep all
   gnn_chunk_size:    384    # temporal chunk size for graph construction
                             # reduce if OOM during GNN forward pass
@@ -59,7 +59,7 @@ MODEL:
   # MLP classifier
   clf_hidden_dim:    512
   clf_depth:         2
-  clf_dropout:       0.5
+  clf_dropout:       0.6
 
 # --- Training -----------------------------------------------------
 TRAIN:
