@@ -26,9 +26,10 @@ import time
 import logging
 import argparse
 
+import numpy as np
 import torch
 import torch.distributed as dist
-from torch.utils.data import DataLoader, random_split
+from torch.utils.data import DataLoader, Subset
 from torch.amp import autocast, GradScaler
 
 
@@ -112,6 +113,41 @@ def make_sampler(dataset, rank: int, world_size: int, shuffle: bool):
             seed=42,
         )
     return None
+
+
+def subject_level_split(
+    dataset, val_frac: float = 0.2, seed: int = 42
+) -> tuple[Subset, Subset]:
+    """
+    Split dataset at the subject level to prevent data leakage.
+
+    A subject's samples across all tasks are assigned entirely to train
+    or entirely to val — never split across both. This is required for
+    HCP data where the same subject contributes samples for each of the
+    8 task conditions.
+
+    Args:
+        dataset:   DynamicFunctionalConnectivityDataset instance
+        val_frac:  Fraction of subjects to assign to validation (default 0.2)
+        seed:      Random seed for reproducibility (default 42)
+
+    Returns:
+        (train_set, val_set) as torch.utils.data.Subset instances
+    """
+    subjects = np.array(sorted(dataset.data["Subject_ID"].unique()))
+    rng      = np.random.default_rng(seed)
+    rng.shuffle(subjects)
+
+    n_val        = int(len(subjects) * val_frac)
+    val_subjs    = set(subjects[:n_val])
+    train_subjs  = set(subjects[n_val:])
+
+    all_ids   = dataset.data["Subject_ID"].values
+    train_idx = [i for i, s in enumerate(all_ids) if s in train_subjs]
+    val_idx   = [i for i, s in enumerate(all_ids) if s in val_subjs]
+
+    return Subset(dataset, train_idx), Subset(dataset, val_idx), \
+           len(train_subjs), len(val_subjs)
 
 
 def collate_fn(batch):
@@ -215,11 +251,18 @@ def main(args):
         **conf.DATASET,
     )
 
-    train_set, val_set = random_split(
-        dataset,
-        [0.8, 0.2],
-        generator=torch.Generator().manual_seed(42),
+    # Splits at subject level to prevent leakage — a subject's samples across
+    # all 8 task conditions are assigned entirely to train or entirely to val.
+    train_set, val_set, n_train_subj, n_val_subj = subject_level_split(
+        dataset, val_frac=0.2, seed=42
     )
+
+    if is_primary(rank):
+        logging.info(
+            f"Dataset: {len(dataset):,} samples | "
+            f"Train: {len(train_set):,} ({n_train_subj} subjects) | "
+            f"Val: {len(val_set):,} ({n_val_subj} subjects)"
+        )
 
     train_sampler = make_sampler(train_set, rank, world_size, shuffle=True)
     val_sampler   = make_sampler(val_set,   rank, world_size, shuffle=False)
@@ -244,12 +287,6 @@ def main(args):
             **loader_kwargs,
         ),
     }
-
-    if is_primary(rank):
-        logging.info(
-            f"Dataset: {len(dataset):,} samples | "
-            f"Train: {len(train_set):,} | Val: {len(val_set):,}"
-        )
 
     if is_primary(rank):
         logging.info(f"Building model (engine={conf.MODEL.engine}) ...")
