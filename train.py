@@ -211,7 +211,6 @@ def main(args):
 
     if is_primary(rank):
         os.makedirs(ckpt_dir, exist_ok=True)
-        os.makedirs(log_dir,  exist_ok=True)
 
         logging.basicConfig(
             level=logging.INFO,
@@ -228,6 +227,7 @@ def main(args):
 
     use_wandb = conf.EXPERIMENT.get("use_wandb", False)
     if use_wandb and is_primary(rank):
+        os.makedirs(log_dir,  exist_ok=True)    
         try:
             import wandb
             wandb.init(
