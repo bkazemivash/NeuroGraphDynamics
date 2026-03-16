@@ -22,7 +22,7 @@ Metrics reported:
     Matthews Correlation Coefficient (MCC), confidence intervals
     (bootstrap, n=1000), full classification report.
 
-Figures saved (300 DPI, publication quality):
+Figures saved:
     confusion_matrix.png   — normalized + raw counts
     roc_curves.png         — per-class + macro-average ROC
     per_class_metrics.png  — bar chart of per-class F1 / precision / recall
@@ -165,7 +165,7 @@ def predict_single(
         dict with keys: predicted_class, predicted_label, confidence,
                         top_k_predictions, probabilities
     """
-    # ── Preprocessing (mirrors DynamicFunctionalConnectivityDataset) ──────────
+    # --- Preprocessing (mirrors DynamicFunctionalConnectivityDataset) ---
 
     # 1. dtype — dataset always returns float32 tensors
     if isinstance(sample, np.ndarray):
