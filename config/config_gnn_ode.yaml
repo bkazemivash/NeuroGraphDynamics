@@ -43,7 +43,7 @@ MODEL:
   z0_depth:          2
 
   # ODE trajectory integrator
-  de_hidden_dim:     512    # dynamics MLP hidden width (was 256)
+  de_hidden_dim:     512    # dynamics MLP hidden width (was 256) 
   de_depth:          2      # dynamics MLP depth
   de_augment_time:   False  # True = time-conditioned AugmentedODEFunc
   de_use_adjoint:    False  # adjoint gradient (memory-efficient backprop)
