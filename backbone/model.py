@@ -13,6 +13,7 @@ Pipeline:
         → NeuralODE  [Scenario 1]  ─┐
           NeuralSDE  [Scenario 2]  ─┴→  z_traj  (B, T, D)
         → TrajectoryFeatureExtractor    z_feat (B, D)
+        → concat(z_pool, z_gnn_pool)    z_comb (B, D + D//2)
         → MLP classifier                logits (B, n_classes)
 
 The only difference between scenario 1 and 2 is the trajectory
@@ -51,18 +52,19 @@ class ModelOutput:
     All tensors produced by a single forward pass.
 
     Attributes:
-        logits:    (B, n_classes)   — raw classifier scores (no softmax)
-        z_pool:    (B, D)           — pooled trajectory embedding
-        z_gnn:     (B, T, D)        — GNN output (pre-integrator)
-        z_traj:    (B, T, D)        — integrated trajectory (mean over SDE samples)
-        diffusion: (B, T, D) | None — per-step SDE diffusion magnitude; None for ODE
+        logits:     (B, n_classes)   — raw classifier scores (no softmax)
+        z_pool:     (B, D)           — pooled trajectory embedding
+        z_gnn_pool: (B, D//2)        — projected GNN pool (contrastive head)
+        z_gnn:      (B, T, D)        — GNN output (pre-integrator)
+        z_traj:     (B, T, D)        — integrated trajectory (mean over SDE samples)
+        diffusion:  (B, T, D) | None — per-step SDE diffusion magnitude; None for ODE
     """
-    logits:    torch.Tensor
-    z_pool:    torch.Tensor
-    z_gnn:     torch.Tensor
-    z_traj:    torch.Tensor
+    logits:     torch.Tensor
+    z_pool:     torch.Tensor
     z_gnn_pool: torch.Tensor
-    diffusion: Optional[torch.Tensor] = None
+    z_gnn:      torch.Tensor
+    z_traj:     torch.Tensor
+    diffusion:  Optional[torch.Tensor] = None
 
 
 class Z0Encoder(nn.Module):
@@ -208,11 +210,11 @@ class TrajectoryFeatureExtractor(nn.Module):
         states = torch.cat(
             [mean_state, start_state, end_state], 
             dim=-1
-            ) # (B,3.D)
+        )                                        # (B,3D)
 
         # --- Dual-stream projection + sum ----------------------
         return (self.scalar_stream(scalars) +
-                self.state_stream(states))      # (B, out_dim)
+                self.state_stream(states))       # (B, D)
 
 
 class BrainDynamicsModel(nn.Module):
@@ -220,8 +222,12 @@ class BrainDynamicsModel(nn.Module):
     End-to-end spatiotemporal brain dynamics classifier.
 
     Supports both Neural ODE and Neural SDE via the `engine` argument.
-    All other components are shared between scenarios, making cross-scenario 
+    All other components are shared between scenarios, making cross-scenario
     differences a clean ablation of the stochastic term.
+
+    The classifier receives a concatenation of trajectory features (z_pool)
+    and projected GNN pool embeddings (z_gnn_pool), giving it access to
+    both the ODE-derived dynamics and the raw GNN representation.
 
     Args:
         n_rois:            Number of brain ROIs (graph nodes).
@@ -353,14 +359,21 @@ class BrainDynamicsModel(nn.Module):
             depth=feat_depth,
         )
 
+        # Contrastive projection head: GNN pool → (B, D//2)
+        # Absorbs collapse pressure from L_con, keeping backbone free to
+        # learn discriminative features for classification.
         self.con_projector = nn.Sequential(
             nn.Linear(z_dim, z_dim),
             nn.ReLU(),
             nn.Linear(z_dim, z_dim // 2),
         )
 
+        # Classifier receives trajectory features + GNN pool concatenated:
+        #   z_pool     (B, D)      — ODE trajectory geometric features
+        #   z_gnn_pool (B, D//2)   — projected GNN temporal mean
+        #   z_combined (B, D+D//2) — richer input than either alone
         self.classifier = MLP(
-            in_dim=z_dim,
+            in_dim=z_dim + z_dim // 2,   # D + D//2
             hidden_dim=clf_hidden_dim,
             out_dim=n_classes,
             depth=clf_depth,
@@ -373,35 +386,35 @@ class BrainDynamicsModel(nn.Module):
             fc_seq: (B, T, n_rois, n_rois) — dynamic FC matrices
 
         Returns:
-            ModelOutput with logits, z_pool, z_gnn, z_traj, diffusion
+            ModelOutput with logits, z_pool, z_gnn_pool, z_gnn, z_traj, diffusion
         """
         B, T = fc_seq.shape[:2]
 
         # GNN: FC sequence → latent node embeddings
-        z_gnn = self.gnn(fc_seq)                    # (B, T, D)
+        z_gnn = self.gnn(fc_seq)                                # (B, T, D)
 
         # Z0 encoder: first timestep → initial condition
-        z0 = self.z0_encoder(z_gnn)                 # (B, D)
-        z0 = z0.float()
+        z0 = self.z0_encoder(z_gnn).float()                     # (B, D)
 
         # Trajectory integration
         diffusion = None
 
         if self.engine == "ode":
-            z_traj = self.integrator(z0, T=T)       # (B, T, D)
+            z_traj = self.integrator(z0, T=T)                   # (B, T, D)
         else:  # sde
-            paths = self.integrator(z0, T=T)        # (S, B, T, D)
-            z_traj = paths.mean(dim=0)              # (B, T, D) — mean path
-            # Diffusion magnitude: std across MC samples, mean over D
-            # Shape (B, T) expanded to (B, T, D) for consistent loss API
-            diffusion = paths.std(dim=0)            # (B, T, D)
+            paths     = self.integrator(z0, T=T)                # (S, B, T, D)
+            z_traj    = paths.mean(dim=0)                       # (B, T, D)
+            diffusion = paths.std(dim=0)                        # (B, T, D)
 
-        # Feature extraction: geometric features from trajectory
-        z_pool = self.feat_extractor(z_traj)        # (B, D)
-        z_gnn_pool = self.con_projector(z_gnn.mean(dim=1))   # (B, D//2)
+        # Trajectory features from ODE path
+        z_pool = self.feat_extractor(z_traj)                    # (B, D)
 
-        # Classification
-        logits = self.classifier(z_pool)            # (B, n_classes)
+        # GNN pool: temporal mean → contrastive projection head
+        z_gnn_pool = self.con_projector(z_gnn.mean(dim=1))      # (B, D//2)
+
+        # Classifier: trajectory features + GNN pool
+        z_combined = torch.cat([z_pool, z_gnn_pool], dim=-1)    # (B, D + D//2)
+        logits     = self.classifier(z_combined)                # (B, n_classes)
 
         return ModelOutput(
             logits=logits,
@@ -443,12 +456,14 @@ if __name__ == "__main__":
         out = model(fc)
         print(f"  forward:  {time.time()-t0:.3f}s")
 
-        assert out.logits.shape == (B, C)
-        assert out.z_pool.shape == (B, 64)
-        assert out.z_gnn.shape  == (B, T, 64)
-        assert out.z_traj.shape == (B, T, 64)
+        assert out.logits.shape     == (B, C), f"logits: {out.logits.shape}"
+        assert out.z_pool.shape     == (B, 64), f"z_pool: {out.z_pool.shape}"
+        assert out.z_gnn_pool.shape == (B, 32), f"z_gnn_pool: {out.z_gnn_pool.shape}"
+        assert out.z_gnn.shape      == (B, T, 64), f"z_gnn: {out.z_gnn.shape}"
+        assert out.z_traj.shape     == (B, T, 64), f"z_traj: {out.z_traj.shape}"
         print(f"  logits:   {out.logits.shape}  ✓")
         print(f"  z_pool:   {out.z_pool.shape}  ✓")
+        print(f"  z_gnn_pool:{out.z_gnn_pool.shape}  ✓")
         print(f"  z_traj:   {out.z_traj.shape}  ✓")
 
         if engine == "sde":
