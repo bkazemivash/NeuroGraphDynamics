@@ -9,6 +9,7 @@ labels, run lengths, NIfTI patterns, and class definitions.
 Supports:
     ya     — HCP Young Adults   (22 - 35,  8 task classes)
     aging  — HCP Aging          (36 - 100, 4 task classes)
+    merged — HCP REST           (22 - 100, age prediction)
 
 Usage:
     from lib.hcp_registry import get_dataset_cfg, REGISTRY
@@ -131,6 +132,34 @@ REGISTRY: Dict[str, HCPDatasetConfig] = {
         subject_hint      = "HCP-Aging subject ID (e.g. 'HCA######')",
         default_condition = "rfMRI_REST",
     ),
+
+    # --- HCP Merged (YA + Aging REST) ----------------------------------------
+    "merged": HCPDatasetConfig(
+        name = "HCP-Merged",
+        conditions = (
+            "rfMRI_REST",
+            "rfMRI_REST1_LR",  "rfMRI_REST1_RL",
+            "rfMRI_REST2_LR",  "rfMRI_REST2_RL",
+            "rfMRI_REST1_AP",  "rfMRI_REST1_PA",
+            "rfMRI_REST2_AP",  "rfMRI_REST2_PA",
+        ),
+        labels = {
+            "rfMRI_REST":      "rest",
+            "rfMRI_REST1_LR":  "rest",  "rfMRI_REST1_RL":  "rest",
+            "rfMRI_REST2_LR":  "rest",  "rfMRI_REST2_RL":  "rest",
+            "rfMRI_REST1_AP":  "rest",  "rfMRI_REST1_PA":  "rest",
+            "rfMRI_REST2_AP":  "rest",  "rfMRI_REST2_PA":  "rest",
+        },
+        run_lengths = {
+            "rest_ya":    1200,   # HCP-YA REST
+            "rest_aging":  478,   # HCP-Aging REST
+        },
+        nifti_pattern     = "*_clean_rclean_tclean.nii.gz",
+        default_time      = 478,
+        class_names       = {0: "REST"},
+        subject_hint      = "HCP-YA ('123456') or HCP-Aging ('HCA######')",
+        default_condition = "rfMRI_REST",
+    ),
 }
 
 
@@ -139,7 +168,7 @@ def get_dataset_cfg(dataset: str) -> HCPDatasetConfig:
     Return the immutable config for the requested dataset key.
 
     Args:
-        dataset: 'ya' | 'aging'
+        dataset: 'ya' | 'aging' | 'merged'
 
     Returns:
         HCPDatasetConfig
