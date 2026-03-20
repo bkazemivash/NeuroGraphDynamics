@@ -390,6 +390,7 @@ if __name__ == "__main__":
     import sys
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
+    print(" 🚨 Smoke test on fc engine.\n")
     rng  = np.random.default_rng(42)
     ts   = rng.standard_normal((200, 100))
     W, S = 30, 1
