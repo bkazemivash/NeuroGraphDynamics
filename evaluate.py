@@ -16,16 +16,20 @@ Two modes:
           --dataset data/ya_test_set.parquet \\
           --output  experiments/results/
 
+Supports HCP-YA (8 classes) and HCP-Aging (4 classes) automatically.
+Class names are resolved from the checkpoint config via hcp_registry —
+no hardcoded class lists anywhere in this module.
+
 Metrics reported:
     Overall accuracy, per-class accuracy, macro/weighted F1,
     precision, recall, AUC-ROC (per-class + macro), Cohen's Kappa,
     Matthews Correlation Coefficient (MCC), confidence intervals
-    (bootstrap, n=1000), full classification report.
+    (bootstrap, n=1000).
 
 Figures saved:
     confusion_matrix.png   — normalized + raw counts
     roc_curves.png         — per-class + macro-average ROC
-    per_class_metrics.png  — bar chart of per-class F1 / precision / recall
+    per_class_metrics.png  — F1 / Precision / Recall / AUC bar chart
     summary_dashboard.png  — one-page overview panel
 
 Author: Behnam Kazemivash
@@ -59,38 +63,46 @@ from sklearn.metrics import (
     roc_curve,
 )
 
+from lib.hcp_registry import REGISTRY
+
 warnings.filterwarnings("ignore")
-
-
-CLASS_NAMES = [
-    "REST", "EMOTION", "GAMBLING", "LANGUAGE",
-    "MOTOR", "RELATIONAL", "SOCIAL", "WM",
-]
-N_CLASSES = len(CLASS_NAMES)
-
-# Publication style
-PLT_STYLE = {
-    "font.family":      "DejaVu Sans",
-    "font.size":        11,
-    "axes.titlesize":   13,
-    "axes.labelsize":   12,
-    "xtick.labelsize":  10,
-    "ytick.labelsize":  10,
-    "legend.fontsize":  10,
-    "figure.dpi":       300,
-    "savefig.dpi":      300,
-    "savefig.bbox":     "tight",
-    "axes.spines.top":  False,
-    "axes.spines.right": False,
-}
-plt.rcParams.update(PLT_STYLE)
 
 PALETTE = [
     "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728",
     "#9467bd", "#8c564b", "#e377c2", "#7f7f7f",
 ]
 
+PLT_STYLE = {
+    "font.family":       "DejaVu Sans",
+    "font.size":         11,
+    "axes.titlesize":    13,
+    "axes.labelsize":    12,
+    "xtick.labelsize":   10,
+    "ytick.labelsize":   10,
+    "legend.fontsize":   10,
+    "figure.dpi":        300,
+    "savefig.dpi":       300,
+    "savefig.bbox":      "tight",
+    "axes.spines.top":   False,
+    "axes.spines.right": False,
+}
+plt.rcParams.update(PLT_STYLE)
 
+
+def resolve_class_names(n_classes: int) -> list[str]:
+    """
+    Return ordered class name list from the registry for the given
+    number of classes.
+
+    Falls back to generic 'Class_N' names for unrecognised counts.
+    """
+    for cfg in REGISTRY.values():
+        if n_classes == len(cfg.class_names):
+            return [cfg.class_names[i] for i in range(n_classes)]
+    return [f"Class_{i}" for i in range(n_classes)]
+
+
+# --- Collate (identical to train.py) -----------------------------------------
 def collate_fn(batch):
     dfcs, labels, ages, genders, _ = zip(*batch)
     lengths = torch.tensor([d.shape[0] for d in dfcs])
@@ -108,13 +120,15 @@ def collate_fn(batch):
     }
 
 
+# --- Checkpoint loader -------------------------------------------------------
 def load_checkpoint(ckpt_path: str, device: torch.device):
     """
     Load model and config from a checkpoint saved by train.py.
 
     Returns:
-        model — BrainDynamicsModel in eval mode on device
-        conf  — OmegaConf config used during training
+        model       — BrainDynamicsModel in eval mode
+        conf        — OmegaConf config used during training
+        class_names — ordered list of class name strings
     """
     sys.path.append(str(Path(ckpt_path).parent.parent.parent))
 
@@ -128,17 +142,32 @@ def load_checkpoint(ckpt_path: str, device: torch.device):
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
 
+    n_classes   = int(conf.MODEL.n_classes)
+    class_names = resolve_class_names(n_classes)
+
+    # Identify dataset type from registry for display
+    dataset_type = next(
+        (k for k, cfg in REGISTRY.items()
+         if len(cfg.class_names) == n_classes),
+        "unknown",
+    )
+
     print(f"Loaded checkpoint : {Path(ckpt_path).name}")
     print(f"  Epoch           : {ckpt['epoch'] + 1}")
     print(f"  Best acc        : {ckpt['best_acc']:.4f}")
     print(f"  Parameters      : {sum(p.numel() for p in model.parameters()):,}")
-    return model, conf
+    print(f"  Dataset type    : {REGISTRY[dataset_type].name if dataset_type in REGISTRY else 'unknown'}"
+          f"  ({n_classes} classes)")
+    print(f"  Classes         : {class_names}")
+    return model, conf, class_names
 
 
+# --- Single sample inference -------------------------------------------------
 def predict_single(
     model: torch.nn.Module,
     sample: np.ndarray | torch.Tensor,
     device: torch.device,
+    class_names: list[str],
     top_k: int = 3,
     max_timepoints: int = 147,
     min_timepoints: int = 10,
@@ -146,28 +175,27 @@ def predict_single(
     """
     Run inference on a single dFC sequence.
 
-    Applies the same preprocessing as DynamicFunctionalConnectivityDataset:
-        - dtype cast to float32
-        - truncation to first max_timepoints frames (onset-locked)
-        - zero-padding if T < max_timepoints (matches collate_fn)
+    Preprocessing mirrors DynamicFunctionalConnectivityDataset exactly:
+        1. float32 cast
+        2. Truncation to first max_timepoints frames (onset-locked)
+        3. Zero-padding if T < max_timepoints (matches collate_fn)
+        4. ValueError if T < min_timepoints
 
     Args:
-        model:          Loaded BrainDynamicsModel in eval mode
-        sample:         (T, R, R) numpy array or torch tensor — raw dFC sequence
+        model:          BrainDynamicsModel in eval mode
+        sample:         (T, R, R) numpy array or torch tensor
         device:         torch device
-        top_k:          Number of top predictions to return (default: 3)
-        max_timepoints: Maximum sequence length the model accepts (default: 147,
-                        matches HCP emotion task length used during training)
-        min_timepoints: Minimum viable sequence length — raises ValueError
-                        if T is below this (default: 10)
+        class_names:    Ordered list of class name strings
+        top_k:          Top-k predictions to return (default: 3)
+        max_timepoints: Max sequence length from training config
+        min_timepoints: Minimum viable length — raises ValueError below
 
     Returns:
-        dict with keys: predicted_class, predicted_label, confidence,
-                        top_k_predictions, probabilities
+        dict: predicted_class, predicted_label, confidence,
+              top_k_predictions, probabilities
     """
-    # --- Preprocessing (mirrors DynamicFunctionalConnectivityDataset) ---
+    n_classes = len(class_names)
 
-    # 1. dtype — dataset always returns float32 tensors
     if isinstance(sample, np.ndarray):
         sample = torch.from_numpy(sample).float()
     else:
@@ -175,7 +203,6 @@ def predict_single(
 
     T = sample.shape[0]
 
-    # 2. Guard: too short to be meaningful
     if T < min_timepoints:
         raise ValueError(
             f"Sample has only {T} timepoints — minimum required is "
@@ -183,8 +210,6 @@ def predict_single(
             f"sequences this short."
         )
 
-    # 3. Truncation — dataset takes the FIRST max_timepoints frames to
-    #    preserve onset-locked dynamics (same logic as __getitem__)
     if T > max_timepoints:
         print(
             f"Warning: sample has {T} timepoints, exceeds "
@@ -194,9 +219,6 @@ def predict_single(
         )
         sample = sample[:max_timepoints]
 
-    # 4. Short sample — dataset raises ValueError for this case; here we
-    #    warn and zero-pad instead (consistent with collate_fn) so single-
-    #    sample inference can still proceed, but flag it to the user.
     elif T < max_timepoints:
         pad_len = max_timepoints - T
         print(
@@ -216,28 +238,29 @@ def predict_single(
         output = model(x)
         probs  = F.softmax(output.logits, dim=-1).squeeze(0)
 
-    top_vals, top_idx = probs.topk(top_k)
+    top_vals, top_idx = probs.topk(min(top_k, n_classes))
 
     return {
         "predicted_class": top_idx[0].item(),
-        "predicted_label": CLASS_NAMES[top_idx[0].item()],
+        "predicted_label": class_names[top_idx[0].item()],
         "confidence":      top_vals[0].item(),
         "top_k_predictions": [
             {
                 "rank":        i + 1,
                 "class":       idx.item(),
-                "label":       CLASS_NAMES[idx.item()],
+                "label":       class_names[idx.item()],
                 "probability": val.item(),
             }
             for i, (idx, val) in enumerate(zip(top_idx, top_vals))
         ],
         "probabilities": {
-            CLASS_NAMES[i]: probs[i].item()
-            for i in range(N_CLASSES)
+            class_names[i]: probs[i].item()
+            for i in range(n_classes)
         },
     }
 
 
+# --- Dataset evaluation ------------------------------------------------------
 @torch.no_grad()
 def run_inference(
     model: torch.nn.Module,
@@ -273,6 +296,7 @@ def run_inference(
     )
 
 
+# --- Bootstrap CI ------------------------------------------------------------
 def bootstrap_ci(
     y_true: np.ndarray,
     y_pred: np.ndarray,
@@ -280,19 +304,20 @@ def bootstrap_ci(
     n_boot: int = 1000,
     ci: float = 0.95,
     seed: int = 42,
-) -> tuple[float, float, float]:
+    ) -> tuple[float, float, float]:
     """
     Compute bootstrap confidence interval for a scalar metric.
 
     Returns:
         (mean, lower, upper)
-    """
+    """    
     rng    = np.random.default_rng(seed)
     n      = len(y_true)
-    scores = []
-    for _ in range(n_boot):
-        idx = rng.integers(0, n, size=n)
-        scores.append(metric_fn(y_true[idx], y_pred[idx]))
+    scores = [
+        metric_fn(y_true[idx := rng.integers(0, n, size=n)],
+                  y_pred[idx])
+        for _ in range(n_boot)
+    ]
     scores = np.array(scores)
     alpha  = (1 - ci) / 2
     return (
@@ -302,20 +327,20 @@ def bootstrap_ci(
     )
 
 
+# --- Metrics -----------------------------------------------------------------
 def compute_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
     y_probs: np.ndarray,
+    class_names: list[str],
     n_boot: int = 1000,
 ) -> dict:
-    """
-    Compute full suite of metrics for a multi-class classification result.
+    """Compute full suite of publication metrics."""
+    n_classes = len(class_names)
 
-    Returns a nested dict ready for JSON serialization.
-    """
     report = classification_report(
         y_true, y_pred,
-        target_names=CLASS_NAMES,
+        target_names=class_names,
         output_dict=True,
         zero_division=0,
     )
@@ -324,23 +349,19 @@ def compute_metrics(
     kappa = cohen_kappa_score(y_true, y_pred)
     mcc   = matthews_corrcoef(y_true, y_pred)
 
-    auc_macro = roc_auc_score(
-        y_true, y_probs, multi_class="ovr", average="macro"
-    )
-    auc_weighted = roc_auc_score(
-        y_true, y_probs, multi_class="ovr", average="weighted"
-    )
+    auc_macro    = roc_auc_score(y_true, y_probs, multi_class="ovr", average="macro")
+    auc_weighted = roc_auc_score(y_true, y_probs, multi_class="ovr", average="weighted")
     auc_per_class = {
-        CLASS_NAMES[i]: roc_auc_score(
+        class_names[i]: roc_auc_score(
             (y_true == i).astype(int), y_probs[:, i]
         )
-        for i in range(N_CLASSES)
+        for i in range(n_classes)
     }
 
     cm = confusion_matrix(y_true, y_pred)
     per_class_acc = {
-        CLASS_NAMES[i]: float(cm[i, i] / cm[i].sum())
-        for i in range(N_CLASSES)
+        class_names[i]: float(cm[i, i] / cm[i].sum())
+        for i in range(n_classes)
     }
 
     acc_mean,   acc_lo,   acc_hi   = bootstrap_ci(y_true, y_pred, accuracy_score,    n_boot)
@@ -371,46 +392,46 @@ def compute_metrics(
                 "support":   int(report[name]["support"]),
                 "auc_roc":   auc_per_class[name],
             }
-            for name in CLASS_NAMES
+            for name in class_names
         },
         "confusion_matrix": cm.tolist(),
     }
 
 
+# --- Figures -----------------------------------------------------------------
+def _palette(n: int) -> list[str]:
+    """Return n colors, cycling PALETTE if needed."""
+    return (PALETTE * ((n // len(PALETTE)) + 1))[:n]
+
+
 def plot_confusion_matrix(
     y_true: np.ndarray,
     y_pred: np.ndarray,
+    class_names: list[str],
     output_dir: Path,
-) -> None:
-    """Save normalised confusion matrix with raw counts annotated."""
-    cm      = confusion_matrix(y_true, y_pred)
+    ) -> None:
+    n  = len(class_names)
+    cm = confusion_matrix(y_true, y_pred)
     cm_norm = cm.astype(float) / cm.sum(axis=1, keepdims=True)
 
-    fig, ax = plt.subplots(figsize=(9, 7))
+    fig, ax = plt.subplots(figsize=(max(7, n), max(6, n - 1)))
     im = ax.imshow(cm_norm, interpolation="nearest", cmap="Blues",
                    vmin=0, vmax=1)
     plt.colorbar(im, ax=ax, fraction=0.046, pad=0.04,
-                 label="Normalised count")
-
-    ax.set_xticks(range(N_CLASSES))
-    ax.set_yticks(range(N_CLASSES))
-    ax.set_xticklabels(CLASS_NAMES, rotation=45, ha="right")
-    ax.set_yticklabels(CLASS_NAMES)
+                 label="Normalized count")
+    ax.set_xticks(range(n))
+    ax.set_yticks(range(n))
+    ax.set_xticklabels(class_names, rotation=45, ha="right")
+    ax.set_yticklabels(class_names)
     ax.set_xlabel("Predicted label")
     ax.set_ylabel("True label")
-    ax.set_title("Confusion Matrix (normalised, raw counts annotated)")
-
+    ax.set_title("Confusion Matrix (normalized, raw counts annotated)")
     thresh = 0.5
-    for i in range(N_CLASSES):
-        for j in range(N_CLASSES):
+    for i in range(n):
+        for j in range(n):
             color = "white" if cm_norm[i, j] > thresh else "black"
-            ax.text(
-                j, i,
-                f"{cm_norm[i,j]:.2f}\n({cm[i,j]})",
-                ha="center", va="center",
-                color=color, fontsize=8,
-            )
-
+            ax.text(j, i, f"{cm_norm[i,j]:.2f}\n({cm[i,j]})",
+                    ha="center", va="center", color=color, fontsize=8)
     fig.tight_layout()
     path = output_dir / "confusion_matrix.png"
     fig.savefig(path, dpi=300)
@@ -421,32 +442,27 @@ def plot_confusion_matrix(
 def plot_roc_curves(
     y_true: np.ndarray,
     y_probs: np.ndarray,
+    class_names: list[str],
     output_dir: Path,
 ) -> None:
-    """Save per-class ROC curves + macro-average."""
-    fig, ax = plt.subplots(figsize=(8, 7))
+    n         = len(class_names)
+    pal       = _palette(n)
+    fig, ax   = plt.subplots(figsize=(8, 7))
+    mean_fpr  = np.linspace(0, 1, 200)
+    tprs, aucs = [], []
 
-    mean_fpr   = np.linspace(0, 1, 200)
-    tprs       = []
-    auc_scores = []
-
-    for i, (name, color) in enumerate(zip(CLASS_NAMES, PALETTE)):
+    for i, (name, color) in enumerate(zip(class_names, pal)):
         binary      = (y_true == i).astype(int)
         fpr, tpr, _ = roc_curve(binary, y_probs[:, i])
         auc         = roc_auc_score(binary, y_probs[:, i])
-        auc_scores.append(auc)
+        aucs.append(auc)
         tprs.append(np.interp(mean_fpr, fpr, tpr))
         ax.plot(fpr, tpr, color=color, lw=1.5,
                 label=f"{name}  (AUC = {auc:.3f})")
 
-    mean_tpr  = np.mean(tprs, axis=0)
-    macro_auc = np.mean(auc_scores)
-    ax.plot(
-        mean_fpr, mean_tpr,
-        color="black", lw=2.5, linestyle="--",
-        label=f"Macro avg  (AUC = {macro_auc:.3f})",
-    )
-
+    ax.plot(mean_fpr, np.mean(tprs, axis=0),
+            color="black", lw=2.5, linestyle="--",
+            label=f"Macro avg  (AUC = {np.mean(aucs):.3f})")
     ax.plot([0, 1], [0, 1], "k:", lw=1, alpha=0.5)
     ax.set_xlim([-0.01, 1.01])
     ax.set_ylim([-0.01, 1.02])
@@ -454,7 +470,6 @@ def plot_roc_curves(
     ax.set_ylabel("True Positive Rate")
     ax.set_title("ROC Curves — One-vs-Rest (per class + macro average)")
     ax.legend(loc="lower right", fontsize=9)
-
     fig.tight_layout()
     path = output_dir / "roc_curves.png"
     fig.savefig(path, dpi=300)
@@ -464,34 +479,29 @@ def plot_roc_curves(
 
 def plot_per_class_metrics(
     metrics: dict,
+    class_names: list[str],
     output_dir: Path,
 ) -> None:
-    """Save grouped bar chart of per-class F1, Precision, Recall, AUC-ROC."""
     pc    = metrics["per_class"]
-    names = list(pc.keys())
-    f1    = [pc[n]["f1"]        for n in names]
-    prec  = [pc[n]["precision"] for n in names]
-    rec   = [pc[n]["recall"]    for n in names]
-    auc   = [pc[n]["auc_roc"]   for n in names]
-
-    x     = np.arange(len(names))
+    f1    = [pc[n]["f1"]        for n in class_names]
+    prec  = [pc[n]["precision"] for n in class_names]
+    rec   = [pc[n]["recall"]    for n in class_names]
+    auc   = [pc[n]["auc_roc"]   for n in class_names]
+    x     = np.arange(len(class_names))
     width = 0.2
 
-    fig, ax = plt.subplots(figsize=(12, 5))
+    fig, ax = plt.subplots(figsize=(max(10, len(class_names) * 1.5), 5))
     ax.bar(x - 1.5*width, f1,   width, label="F1",        color=PALETTE[0], alpha=0.85)
     ax.bar(x - 0.5*width, prec, width, label="Precision", color=PALETTE[1], alpha=0.85)
     ax.bar(x + 0.5*width, rec,  width, label="Recall",    color=PALETTE[2], alpha=0.85)
     ax.bar(x + 1.5*width, auc,  width, label="AUC-ROC",   color=PALETTE[3], alpha=0.85)
-
     ax.set_xticks(x)
-    ax.set_xticklabels(names, rotation=30, ha="right")
+    ax.set_xticklabels(class_names, rotation=30, ha="right")
     ax.set_ylim(0, 1.08)
     ax.set_ylabel("Score")
     ax.set_title("Per-class Metrics: F1 / Precision / Recall / AUC-ROC")
     ax.legend(loc="lower right")
-    ax.axhline(y=1/N_CLASSES, color="grey", linestyle=":", lw=1,
-               label="Chance")
-
+    ax.axhline(y=1/len(class_names), color="grey", linestyle=":", lw=1)
     fig.tight_layout()
     path = output_dir / "per_class_metrics.png"
     fig.savefig(path, dpi=300)
@@ -501,19 +511,17 @@ def plot_per_class_metrics(
 
 def plot_summary_dashboard(
     metrics: dict,
+    class_names: list[str],
     output_dir: Path,
 ) -> None:
-    """
-    Single-page summary figure combining key overall metrics.
-    Useful as a quick overview panel for a paper supplement.
-    """
     ov  = metrics["overall"]
     pc  = metrics["per_class"]
+    pal = _palette(len(class_names))
 
     fig = plt.figure(figsize=(14, 5))
     gs  = gridspec.GridSpec(1, 3, figure=fig, wspace=0.35)
 
-    # --- Panel 1: Overall metrics table ----------------------------
+    # Overall metrics table
     ax1 = fig.add_subplot(gs[0])
     ax1.axis("off")
     rows = [
@@ -527,10 +535,8 @@ def plot_summary_dashboard(
         ["MCC",                f"{ov['mcc']:.4f}"],
     ]
     table = ax1.table(
-        cellText=rows,
-        colLabels=["Metric", "Value"],
-        cellLoc="left", loc="center",
-        colWidths=[0.6, 0.4],
+        cellText=rows, colLabels=["Metric", "Value"],
+        cellLoc="left", loc="center", colWidths=[0.6, 0.4],
     )
     table.auto_set_font_size(False)
     table.set_fontsize(10)
@@ -543,22 +549,22 @@ def plot_summary_dashboard(
             cell.set_facecolor("#f0f0f0")
     ax1.set_title("Overall Metrics", fontweight="bold", pad=12)
 
-    # --- Panel 2: Per-class accuracy bar ---------------------------
-    ax2 = fig.add_subplot(gs[1])
-    accs = [pc[n]["accuracy"] for n in CLASS_NAMES]
-    bars = ax2.barh(CLASS_NAMES, accs, color=PALETTE, alpha=0.85)
+    # Per-class accuracy
+    ax2  = fig.add_subplot(gs[1])
+    accs = [pc[n]["accuracy"] for n in class_names]
+    bars = ax2.barh(class_names, accs, color=pal, alpha=0.85)
     ax2.set_xlim(0, 1.1)
     ax2.set_xlabel("Accuracy")
     ax2.set_title("Per-class Accuracy", fontweight="bold")
-    ax2.axvline(x=1/N_CLASSES, color="grey", linestyle=":", lw=1)
+    ax2.axvline(x=1/len(class_names), color="grey", linestyle=":", lw=1)
     for bar, val in zip(bars, accs):
         ax2.text(val + 0.01, bar.get_y() + bar.get_height()/2,
                  f"{val:.3f}", va="center", fontsize=9)
 
-    # --- Panel 3: Per-class AUC-ROC bar ----------------------------
-    ax3 = fig.add_subplot(gs[2])
-    aucs = [pc[n]["auc_roc"] for n in CLASS_NAMES]
-    bars3 = ax3.barh(CLASS_NAMES, aucs, color=PALETTE, alpha=0.85)
+    # Per-class AUC-ROC
+    ax3   = fig.add_subplot(gs[2])
+    aucs  = [pc[n]["auc_roc"] for n in class_names]
+    bars3 = ax3.barh(class_names, aucs, color=pal, alpha=0.85)
     ax3.set_xlim(0.5, 1.05)
     ax3.set_xlabel("AUC-ROC")
     ax3.set_title("Per-class AUC-ROC", fontweight="bold")
@@ -573,9 +579,12 @@ def plot_summary_dashboard(
     print(f"  Saved: {path}")
 
 
-def save_report(metrics: dict, output_dir: Path) -> None:
-    """Save metrics as JSON and a human-readable text summary."""
-
+# --- Report ------------------------------------------------------------------
+def save_report(
+    metrics: dict,
+    class_names: list[str],
+    output_dir: Path,
+) -> None:
     json_path = output_dir / "metrics.json"
     with open(json_path, "w") as f:
         json.dump(metrics, f, indent=2)
@@ -583,34 +592,28 @@ def save_report(metrics: dict, output_dir: Path) -> None:
 
     ov  = metrics["overall"]
     pc  = metrics["per_class"]
-    txt = []
-    txt.append("=" * 60)
-    txt.append("  Brain Dynamics Classifier — Evaluation Report")
-    txt.append("=" * 60)
-    txt.append("")
-    txt.append("--- Overall Metrics ----------------------------")
-    txt.append(f"  Accuracy          : {ov['accuracy']:.4f}  "
-               f"(95% CI [{ov['accuracy_ci_95'][0]:.4f}, "
-               f"{ov['accuracy_ci_95'][1]:.4f}])")
-    txt.append(f"  F1  (macro)       : {ov['f1_macro']:.4f}")
-    txt.append(f"  F1  (weighted)    : {ov['f1_weighted']:.4f}")
-    txt.append(f"  Precision (macro) : {ov['precision_macro']:.4f}")
-    txt.append(f"  Recall    (macro) : {ov['recall_macro']:.4f}")
-    txt.append(f"  AUC-ROC   (macro) : {ov['auc_roc_macro']:.4f}")
-    txt.append(f"  AUC-ROC (weighted): {ov['auc_roc_weighted']:.4f}")
-    txt.append(f"  Cohen's κ         : {ov['cohen_kappa']:.4f}  "
-               f"(95% CI [{ov['kappa_ci_95'][0]:.4f}, "
-               f"{ov['kappa_ci_95'][1]:.4f}])")
-    txt.append(f"  MCC               : {ov['mcc']:.4f}  "
-               f"(95% CI [{ov['mcc_ci_95'][0]:.4f}, "
-               f"{ov['mcc_ci_95'][1]:.4f}])")
-    txt.append("")
-    txt.append("--- Per-class Metrics --------------------------")
-    header = (f"  {'Class':<12} {'Acc':>6} {'Prec':>6} "
-              f"{'Rec':>6} {'F1':>6} {'AUC':>6} {'N':>5}")
-    txt.append(header)
-    txt.append("  " + "-" * 52)
-    for name in CLASS_NAMES:
+    txt = [
+        "=" * 60,
+        "  Brain Dynamics Classifier — Evaluation Report",
+        "=" * 60, "",
+        f"  Accuracy          : {ov['accuracy']:.4f}  "
+        f"(95% CI [{ov['accuracy_ci_95'][0]:.4f}, {ov['accuracy_ci_95'][1]:.4f}])",
+        f"  F1  (macro)       : {ov['f1_macro']:.4f}",
+        f"  F1  (weighted)    : {ov['f1_weighted']:.4f}",
+        f"  Precision (macro) : {ov['precision_macro']:.4f}",
+        f"  Recall    (macro) : {ov['recall_macro']:.4f}",
+        f"  AUC-ROC   (macro) : {ov['auc_roc_macro']:.4f}",
+        f"  AUC-ROC (weighted): {ov['auc_roc_weighted']:.4f}",
+        f"  Cohen's κ         : {ov['cohen_kappa']:.4f}  "
+        f"(95% CI [{ov['kappa_ci_95'][0]:.4f}, {ov['kappa_ci_95'][1]:.4f}])",
+        f"  MCC               : {ov['mcc']:.4f}  "
+        f"(95% CI [{ov['mcc_ci_95'][0]:.4f}, {ov['mcc_ci_95'][1]:.4f}])",
+        "",
+        "--- Per-class Metrics ---",
+        f"  {'Class':<12} {'Acc':>6} {'Prec':>6} {'Rec':>6} {'F1':>6} {'AUC':>6} {'N':>5}",
+        "  " + "-" * 52,
+    ]
+    for name in class_names:
         m = pc[name]
         txt.append(
             f"  {name:<12} "
@@ -621,8 +624,7 @@ def save_report(metrics: dict, output_dir: Path) -> None:
             f"{m['auc_roc']:>6.4f} "
             f"{m['support']:>5d}"
         )
-    txt.append("")
-    txt.append("=" * 60)
+    txt += ["", "=" * 60]
 
     summary = "\n".join(txt)
     print("\n" + summary)
@@ -640,24 +642,23 @@ def main(args):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"\nDevice: {device}")
 
-    model, conf = load_checkpoint(args.ckpt, device)
+    model, conf, class_names = load_checkpoint(args.ckpt, device)
     max_timepoints = int(conf.DATASET.max_timepoints)
 
-    # --- Single sample mode ----------------------------
+    # Single sample mode
     if args.sample:
         sample = np.load(args.sample)
         print(f"\nSample shape: {sample.shape}  "
               f"(T={sample.shape[0]}, R={sample.shape[1]})")
-
         result = predict_single(
             model, sample, device,
+            class_names=class_names,
             top_k=3,
             max_timepoints=max_timepoints,
         )
-
         print(f"\nPrediction : {result['predicted_label']}  "
               f"(confidence: {result['confidence']:.4f})")
-        print("\nTop-3 predictions:")
+        print(f"\nTop-{min(3, len(class_names))} predictions:")
         for p in result["top_k_predictions"]:
             print(f"  {p['rank']}. {p['label']:<12} {p['probability']:.4f}")
         print("\nAll class probabilities:")
@@ -666,7 +667,7 @@ def main(args):
             print(f"  {cls:<12} {prob:.4f}  {bar}")
         return
 
-    # --- Full test set evaluation mode ----------------------------
+    # Full test set evaluation mode
     if not args.dataset:
         raise ValueError(
             "Provide --dataset for full evaluation "
@@ -681,7 +682,12 @@ def main(args):
         data_file=args.dataset,
         **conf.DATASET,
     )
-    print(f"  Test samples: {len(dataset):,}")
+    print(f"  Test samples  : {len(dataset):,}")
+    print(
+        f"  Dataset type  : "
+        f"{REGISTRY[dataset.dataset_type].name if dataset.dataset_type in REGISTRY else 'unknown'}"
+    )
+    print(f"  Classes       : {class_names}")
 
     dataloader = DataLoader(
         dataset,
@@ -696,15 +702,17 @@ def main(args):
     y_true, y_pred, y_probs = run_inference(model, dataloader, device)
 
     print("Computing metrics (bootstrap n=1000) ...")
-    metrics = compute_metrics(y_true, y_pred, y_probs, n_boot=1000)
+    metrics = compute_metrics(
+        y_true, y_pred, y_probs, class_names, n_boot=1000
+    )
 
     print("\nGenerating figures ...")
-    plot_confusion_matrix(y_true, y_pred, output_dir)
-    plot_roc_curves(y_true, y_probs, output_dir)
-    plot_per_class_metrics(metrics, output_dir)
-    plot_summary_dashboard(metrics, output_dir)
+    plot_confusion_matrix(y_true, y_pred, class_names, output_dir)
+    plot_roc_curves(y_true, y_probs, class_names, output_dir)
+    plot_per_class_metrics(metrics, class_names, output_dir)
+    plot_summary_dashboard(metrics, class_names, output_dir)
 
-    save_report(metrics, output_dir)
+    save_report(metrics, class_names, output_dir)
     print(f"\nAll results saved to: {output_dir}/")
 
 
@@ -712,26 +720,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="Brain Dynamics Classifier — Evaluation",
         description=(
-            "Single-sample inference or full test set evaluation "
-            "with publication-quality metrics and figures."
+            "Single-sample inference or full test set evaluation. "
+            "Supports HCP-YA and HCP-Aging automatically via hcp_registry."
         ),
     )
-    parser.add_argument(
-        "--ckpt", required=True,
-        help="Path to model checkpoint (.pth)"
-    )
-    parser.add_argument(
-        "--dataset", default=None,
-        help="Path to test parquet file (full evaluation mode)"
-    )
-    parser.add_argument(
-        "--sample", default=None,
-        help="Path to a single .npy dFC sample (single inference mode)"
-    )
-    parser.add_argument(
-        "--output", default="experiments/results",
-        help="Output directory for metrics and figures "
-             "(default: experiments/results)"
-    )
+    parser.add_argument("--ckpt",    required=True,
+                        help="Path to model checkpoint (.pth)")
+    parser.add_argument("--dataset", default=None,
+                        help="Path to test parquet file (full evaluation mode)")
+    parser.add_argument("--sample",  default=None,
+                        help="Path to a single .npy dFC sample (single inference)")
+    parser.add_argument("--output",  default="experiments/results",
+                        help="Output directory (default: experiments/results)")
     args = parser.parse_args()
     main(args)
