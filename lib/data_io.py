@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-dFC Dataset for Binary and Multi-Class Classification
+dFC Dataset for Classification and Regression
+
+Supports both HCP-YA (8 classes) and HCP-Aging (4 classes) for task
+classification, and can also be used for age prediction as a regression
+target. Dataset identity is detected automatically from the parquet
+content — no manual flag required.
+
+All dataset-specific constants (class names, run lengths) live in
+lib/hcp_registry.py. This module is responsible only for loading,
+preprocessing, and serving samples.
 
 Parquet Format:
    File_Path, Subject_ID, Age, Gender, Race, Ethnicity, State (class)
-    sub001_run4_PC_orig.npy, sub001, 64, M, ..., 1
-    sub002_run1_PC_orig.npy, sub002, 28, F, ..., 0
-
-HCP sequence lengths (for max_timepoints reference):
-    Resting-state : 1200
-    WM            :  376
-    Language      :  287
-    Social        :  245
-    Motor         :  255
-    Gambling      :  224
-    Relational    :  203
-    Emotion       :  147   ← shortest task; use for multi-task truncation
 
 Author: Behnam Kazemivash
 """
@@ -28,52 +25,43 @@ import torch
 from torch.utils.data import Dataset
 from typing import Optional, Tuple, Dict
 import matplotlib.pyplot as plt
+from .hcp_registry import REGISTRY
 
 
 class DynamicFunctionalConnectivityDataset(Dataset):
     """
-    Dataset for dFC data with demographics for studying life span changes.
-    Supports both binary (class 0, 1) and multi-class (class 0, 1, 2, ...)
-    classification.
+    Dataset for dFC data supporting both HCP-YA and HCP-Aging.
+
+    Dataset identity (ya / aging / merged) is inferred automatically from
+    the number of unique classes in the parquet — no manual flag needed.
 
     Truncation:
-        When mixing tasks with different sequence lengths in the same
-        experiment, set max_timepoints to the shortest task length so that
-        all scalar trajectory features (path length, speed, etc.) are
-        computed over the same time horizon and are directly comparable
-        across classes.  For single-task experiments, leave it as None.
+        When mixing tasks with different sequence lengths, set
+        max_timepoints to the shortest task length so that all scalar
+        trajectory features are comparable across classes.
 
-        HCP multi-task recommendation: max_timepoints=147 (emotion length).
+        HCP-YA      multi-task: max_timepoints=118  (emotion)
+        HCP-Aging   multi-task: max_timepoints=155  (vismotor)
+        HCP-Merged  regression: max_timepoints=  (rest)
 
-        Truncation takes the FIRST max_timepoints windows — preserving the
-        onset-locked dynamics that are most informative for classification.
+        Truncation takes the FIRST max_timepoints windows — preserving
+        onset-locked dynamics.
 
     Args:
-        data_file (str):             Path to parquet metadata file.
-        root_dir (str, optional):    Root directory for dFC files. If None,
-                                     uses absolute paths from File_Path column.
-        transform (callable):        Optional transform applied to raw dFC array
-                                     before tensor conversion.
-        normalize_age (bool):        Normalise age to [0, 1] (default: True).
-        max_timepoints (int, optional): Truncate all sequences to this length.
-                                        None = no truncation (default).
+        data_file (str):            Path to parquet metadata file.
+        root_dir (str, optional):   Root directory for dFC files.
+                                    None = absolute paths from File_Path.
+        transform (callable):       Optional transform applied to raw dFC.
+        normalize_age (bool):       Normalize age to [0, 1] (default: True).
+                                    Normalization is dataset-local — YA and
+                                    Aging ranges are each normalized
+                                    independently.
+        max_timepoints (int, optional): Truncate sequences to this length.
 
     Returns:
         Tuple: (dfc, label, age, gender, subject_id)
             dfc shape: (T, R, R) or (max_timepoints, R, R) if truncated
     """
-
-    # HCP dFC lengths for reference
-    HCP_dFC_LENGTHS: Dict[str, int] = {
-        'rest':       1200,
-        'wm':          376,
-        'language':    287,
-        'social':      245,
-        'motor':       255,
-        'gambling':    224,
-        'relational':  203,
-        'emotion':     147,
-    }
 
     def __init__(
         self,
@@ -83,10 +71,10 @@ class DynamicFunctionalConnectivityDataset(Dataset):
         normalize_age: bool = True,
         max_timepoints: Optional[int] = None,
     ):
-        self.data = pd.read_parquet(data_file)
-        self.root_dir = root_dir
-        self.transform = transform
-        self.normalize_age = normalize_age
+        self.data           = pd.read_parquet(data_file)
+        self.root_dir       = root_dir
+        self.transform      = transform
+        self.normalize_age  = normalize_age
         self.max_timepoints = max_timepoints
 
         # Validate required columns
@@ -104,7 +92,7 @@ class DynamicFunctionalConnectivityDataset(Dataset):
                     f"got {max_timepoints}"
                 )
 
-        # Encode gender to numeric (M=1, F=0)
+        # Encode gender: M=1, F=0
         self.data['Gender_encoded'] = self.data['Gender'].map(
             {'M': 1, 'F': 0}
         )
@@ -113,7 +101,10 @@ class DynamicFunctionalConnectivityDataset(Dataset):
                 "Some Gender values could not be encoded (expected M/F only)"
             )
 
-        # Normalize age if requested
+        # Age normalization — dataset-local so YA and Aging are each
+        # normalized within their own age range independently.
+        # For merged datasets (age prediction), normalization spans
+        # the full combined range automatically.
         if normalize_age:
             self.age_min = self.data['Age'].min()
             self.age_max = self.data['Age'].max()
@@ -122,8 +113,43 @@ class DynamicFunctionalConnectivityDataset(Dataset):
                 / (self.age_max - self.age_min)
             )
 
-        # Number of unique classes
-        self.n_classes = self.data['State'].nunique()
+        self.n_classes    = self.data['State'].nunique()
+        self.dataset_type = self._detect_dataset_type()
+
+    def _detect_dataset_type(self) -> str:
+        """
+        Infer dataset type from number of unique classes.
+
+        Matches against REGISTRY entries by class count:
+            ya     → 8 classes
+            aging  → 4 classes
+            merged → 1 class  (REST only, for age prediction)
+
+        Falls back to 'unknown' for unrecognised class counts.
+        """
+        for key, cfg in REGISTRY.items():
+            if self.n_classes == len(cfg.class_names):
+                return key
+        return "unknown"
+
+    @property
+    def dataset_name(self) -> str:
+        """Human-readable dataset name (e.g. 'HCP-YA', 'HCP-Aging')."""
+        if self.dataset_type in REGISTRY:
+            return REGISTRY[self.dataset_type].name
+        return "Unknown"
+
+    @property
+    def class_names(self) -> Dict[int, str]:
+        """Integer → uppercase task name for the detected dataset."""
+        if self.dataset_type in REGISTRY:
+            return REGISTRY[self.dataset_type].class_names
+        return {i: str(i) for i in range(self.n_classes)}
+
+    @property
+    def class_names_list(self) -> list[str]:
+        """Ordered list of class name strings (index = class integer)."""
+        return [self.class_names[i] for i in range(self.n_classes)]
 
     def __len__(self) -> int:
         return len(self.data)
@@ -134,17 +160,14 @@ class DynamicFunctionalConnectivityDataset(Dataset):
 
         row = self.data.iloc[idx]
 
-        # Load dFC data
         dfc_path = row['File_Path']
         if self.root_dir:
             dfc_path = os.path.join(self.root_dir, dfc_path)
 
         dfc = np.load(dfc_path)   # (T, R, R)
 
-        # Truncate to max_timepoints if specified
-        # Takes the first max_timepoints windows — preserves onset-locked
-        # dynamics and ensures all scalar trajectory features are computed
-        # over identical time horizons across tasks and subjects.
+        # Truncate to first max_timepoints frames — preserves onset-locked
+        # dynamics and ensures comparable trajectory features across tasks
         if self.max_timepoints is not None:
             if dfc.shape[0] < self.max_timepoints:
                 raise ValueError(
@@ -152,20 +175,14 @@ class DynamicFunctionalConnectivityDataset(Dataset):
                     f"{dfc.shape[0]} < max_timepoints {self.max_timepoints}. "
                     f"Check preprocessing or reduce max_timepoints."
                 )
-            dfc = dfc[:self.max_timepoints]   # (max_timepoints, R, R)
+            dfc = dfc[:self.max_timepoints]
 
-        # Apply transform if provided
         if self.transform:
             dfc = self.transform(dfc)
 
-        # Convert to tensor
-        dfc = torch.from_numpy(dfc).float()
-
-        # Label
-        label = int(row['State'])
-
-        # Covariates
-        age = float(
+        dfc        = torch.from_numpy(dfc).float()
+        label      = int(row['State'])
+        age        = float(
             row['Age_normalized'] if self.normalize_age else row['Age']
         )
         gender     = int(row['Gender_encoded'])
@@ -176,15 +193,18 @@ class DynamicFunctionalConnectivityDataset(Dataset):
     def get_demographics(self) -> Dict:
         """Return demographic statistics."""
         return {
-            'n_samples':   len(self),
-            'n_subjects':  self.data['Subject_ID'].nunique(),
-            'n_classes':   self.n_classes,
+            'dataset_name':   self.dataset_name,
+            'dataset_type':   self.dataset_type,
+            'n_samples':      len(self),
+            'n_subjects':     self.data['Subject_ID'].nunique(),
+            'n_classes':      self.n_classes,
+            'class_names':    self.class_names,
             'max_timepoints': self.max_timepoints,
-            'age_mean':    self.data['Age'].mean(),
-            'age_std':     self.data['Age'].std(),
-            'age_range':   (self.data['Age'].min(), self.data['Age'].max()),
-            'gender_dist': self.data['Gender'].value_counts().to_dict(),
-            'state_dist':  (
+            'age_mean':       self.data['Age'].mean(),
+            'age_std':        self.data['Age'].std(),
+            'age_range':      (self.data['Age'].min(), self.data['Age'].max()),
+            'gender_dist':    self.data['Gender'].value_counts().to_dict(),
+            'state_dist':     (
                 self.data['State'].value_counts().sort_index().to_dict()
             ),
         }
@@ -194,7 +214,7 @@ class DynamicFunctionalConnectivityDataset(Dataset):
         Compute inverse-frequency class weights for imbalanced datasets.
 
         Returns:
-            torch.Tensor: Normalised class weights, shape (n_classes,)
+            torch.Tensor: Normalized class weights, shape (n_classes,)
         """
         counts  = self.data['State'].value_counts().sort_index()
         weights = 1.0 / counts.values
@@ -202,14 +222,18 @@ class DynamicFunctionalConnectivityDataset(Dataset):
         return torch.FloatTensor(weights)
 
     def display_info(self, figsize: Tuple[int, int] = (15, 10)) -> None:
-        """Visualise dataset statistics with plots."""
+        """Visualise dataset statistics."""
         fig, axes = plt.subplots(2, 3, figsize=figsize)
-        fig.suptitle('Dataset Statistics', fontsize=16, fontweight='bold')
+        fig.suptitle(
+            f'Dataset Statistics — {self.dataset_name}',
+            fontsize=16, fontweight='bold',
+        )
 
         unique_states = sorted(self.data['State'].unique())
         n_classes     = len(unique_states)
+        names         = self.class_names
 
-        # 1. Age distribution
+        # Age distribution
         axes[0, 0].hist(self.data['Age'], bins=20, color='skyblue',
                         edgecolor='black')
         axes[0, 0].set_xlabel('Age (years)')
@@ -221,7 +245,7 @@ class DynamicFunctionalConnectivityDataset(Dataset):
         )
         axes[0, 0].legend()
 
-        # 2. Gender distribution
+        # Gender distribution
         gender_counts = self.data['Gender'].value_counts()
         axes[0, 1].bar(gender_counts.index, gender_counts.values,
                        color=['lightcoral', 'lightblue'], edgecolor='black')
@@ -232,13 +256,12 @@ class DynamicFunctionalConnectivityDataset(Dataset):
             axes[0, 1].text(i, v + 5, str(v), ha='center',
                             fontweight='bold')
 
-        # 3. Class distribution
+        # Class distribution
         state_counts = self.data['State'].value_counts().sort_index()
-        colors = plt.cm.Set3(range(n_classes))
-        axes[0, 2].bar(
-            [f'Class {s}' for s in state_counts.index],
-            state_counts.values, color=colors, edgecolor='black'
-        )
+        colors       = plt.cm.Set3(range(n_classes))
+        xlabels      = [names.get(s, f'Class {s}') for s in state_counts.index]
+        axes[0, 2].bar(xlabels, state_counts.values,
+                       color=colors, edgecolor='black')
         axes[0, 2].set_ylabel('Count')
         axes[0, 2].set_title('Class Distribution')
         axes[0, 2].tick_params(axis='x', rotation=45)
@@ -246,19 +269,21 @@ class DynamicFunctionalConnectivityDataset(Dataset):
             axes[0, 2].text(i, v + 5, str(v), ha='center',
                             fontweight='bold')
 
-        # 4. Age by class
+        # Age by class
         colors_state = plt.cm.tab10(range(n_classes))
         for i, state in enumerate(unique_states):
             state_ages = self.data[self.data['State'] == state]['Age']
-            axes[1, 0].hist(state_ages, bins=15, alpha=0.6,
-                            label=f'Class {state}', edgecolor='black',
-                            color=colors_state[i])
+            axes[1, 0].hist(
+                state_ages, bins=15, alpha=0.6,
+                label=names.get(state, f'Class {state}'),
+                edgecolor='black', color=colors_state[i],
+            )
         axes[1, 0].set_xlabel('Age (years)')
         axes[1, 0].set_ylabel('Count')
         axes[1, 0].set_title('Age Distribution by Class')
         axes[1, 0].legend()
 
-        # 5. Age by gender
+        # Age by gender
         for gender in ['M', 'F']:
             gender_ages = self.data[self.data['Gender'] == gender]['Age']
             axes[1, 1].hist(gender_ages, bins=15, alpha=0.6,
@@ -268,19 +293,22 @@ class DynamicFunctionalConnectivityDataset(Dataset):
         axes[1, 1].set_title('Age Distribution by Gender')
         axes[1, 1].legend()
 
-        # 6. Summary text
+        # Summary text
         axes[1, 2].axis('off')
-        male_ages   = self.data[self.data['Gender'] == 'M']['Age']
-        female_ages = self.data[self.data['Gender'] == 'F']['Age']
+        male_ages       = self.data[self.data['Gender'] == 'M']['Age']
+        female_ages     = self.data[self.data['Gender'] == 'F']['Age']
         class_dist_text = '\n'.join(
-            [f'  Class {s}: {c}' for s, c in state_counts.items()]
+            [f'  {names.get(s, s)}: {c}' for s, c in state_counts.items()]
         )
-        trunc_str = (f"{self.max_timepoints}" if self.max_timepoints
-                     else "None (no truncation)")
+        trunc_str = (
+            f"{self.max_timepoints}" if self.max_timepoints
+            else "None (no truncation)"
+        )
         summary_text = f"""
         Summary Statistics
         {'='*30}
 
+        Dataset:         {self.dataset_name}
         Total Samples:   {len(self.data)}
         Unique Subjects: {self.data['Subject_ID'].nunique()}
         max_timepoints:  {trunc_str}
@@ -337,49 +365,40 @@ class RandomTimeWindowDropout:
             n_windows = dfc.shape[0]
             n_drop    = max(1, int(n_windows * 0.1))
             keep_idx  = np.sort(
-                np.random.choice(n_windows, n_windows - n_drop, replace=False)
+                np.random.choice(
+                    n_windows, n_windows - n_drop, replace=False
+                )
             )
             return dfc[keep_idx]
         return dfc
 
 
 if __name__ == "__main__":
-    # --- Smoke tests -----------------------------------
-    print(" 🚨 Quick test on DynamicFunctionalConnectivityDataset.\n")
-    try:
+    print("\n 🚨 Smoke test on DynamicFunctionalConnectivityDataset.\n")
+
+    test_cases = [
+        ('~/Projects/NeuroGraphDynamics/data/ya_train_set.parquet',     'HCP-YA'),
+        ('~/Projects/NeuroGraphDynamics/data/aging_train_set.parquet',  'HCP-Aging'),
+        ('~/Projects/NeuroGraphDynamics/data/merged_train_set.parquet', 'HCP-Merged'),
+    ]
+
+    for parquet, label in test_cases:
+        path = os.path.expanduser(parquet)
+        if not os.path.exists(path):
+            print(f"  Skipping {label} — file not found: {path}\n")
+            continue
+
+        print(f"[ {label} ]")
         dataset = DynamicFunctionalConnectivityDataset(
-            data_file=os.path.expanduser(
-                '~/Projects/NeuroGraphDynamics/data/ya_train_set.parquet'
-            ),
-            normalize_age=False,
-            max_timepoints=147,   # multi-task: truncate to emotion length
+            data_file=path, normalize_age=True,
         )
-        print(f"Dataset size:      {len(dataset)}")
-        print(f"Number of classes: {dataset.n_classes}")
-        print(f"max_timepoints:    {dataset.max_timepoints}")
-
-        dfc, label, age, gender, subject_id = dataset[0]
-        print(f"\nSample 0:")
-        print(f"  dFC shape:  {dfc.shape}")
-        print(f"  Label:      {label}")
-        print(f"  Age:        {age}")
-        print(f"  Gender:     {gender}")
-        print(f"  Subject ID: {subject_id}")
-
-        assert dfc.shape[0] == 147, (
-            f"Expected T=147, got {dfc.shape[0]}"
-        )
-        print("\n  Truncation ✓")
-
-        demographics = dataset.get_demographics()
-        print("\nDemographics:")
-        for k, v in demographics.items():
-            print(f"  {k}: {v}")
-
-        weights = dataset.get_class_weights()
-        print(f"\nClass weights: {weights}")
-
+        print(f"  Dataset name   : {dataset.dataset_name}")
+        print(f"  Detected type  : {dataset.dataset_type}")
+        print(f"  Samples        : {len(dataset)}")
+        print(f"  Classes        : {dataset.n_classes}")
+        print(f"  Class names    : {dataset.class_names_list}")
+        demo = dataset.get_demographics()
+        print(f"  Age range      : {demo['age_range']}")
+        print(f"  Gender dist    : {demo['gender_dist']}")
+        print()
         dataset.display_info()
-
-    except Exception as e:
-        print(f"Unexpected error: {type(e).__name__} - {e}")
