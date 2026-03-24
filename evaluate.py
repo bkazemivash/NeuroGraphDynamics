@@ -26,11 +26,17 @@ Metrics reported:
     Matthews Correlation Coefficient (MCC), confidence intervals
     (bootstrap, n=1000).
 
+Component ablation:
+    Trajectory-only  — classifier receives z_pool,     z_gnn_pool zeroed
+    GNN-only         — classifier receives z_gnn_pool, z_pool zeroed
+    Combined (full)  — standard forward pass (both components)
+
 Figures saved:
-    confusion_matrix.png   — normalized + raw counts
-    roc_curves.png         — per-class + macro-average ROC
-    per_class_metrics.png  — F1 / Precision / Recall / AUC bar chart
-    summary_dashboard.png  — one-page overview panel
+    confusion_matrix.png      — normalized + raw counts
+    roc_curves.png            — per-class + macro-average ROC
+    per_class_metrics.png     — F1 / Precision / Recall / AUC bar chart
+    summary_dashboard.png     — one-page overview panel
+    ablation_comparison.png   — trajectory vs GNN vs combined accuracy
 
 Author: Behnam Kazemivash
 """
@@ -145,7 +151,6 @@ def load_checkpoint(ckpt_path: str, device: torch.device):
     n_classes   = int(conf.MODEL.n_classes)
     class_names = resolve_class_names(n_classes)
 
-    # Identify dataset type from registry for display
     dataset_type = next(
         (k for k, cfg in REGISTRY.items()
          if len(cfg.class_names) == n_classes),
@@ -156,8 +161,11 @@ def load_checkpoint(ckpt_path: str, device: torch.device):
     print(f"  Epoch           : {ckpt['epoch'] + 1}")
     print(f"  Best acc        : {ckpt['best_acc']:.4f}")
     print(f"  Parameters      : {sum(p.numel() for p in model.parameters()):,}")
-    print(f"  Dataset type    : {REGISTRY[dataset_type].name if dataset_type in REGISTRY else 'unknown'}"
-          f"  ({n_classes} classes)")
+    print(
+        f"  Dataset type    : "
+        f"{REGISTRY[dataset_type].name if dataset_type in REGISTRY else 'unknown'}"
+        f"  ({n_classes} classes)"
+    )
     print(f"  Classes         : {class_names}")
     return model, conf, class_names
 
@@ -278,7 +286,7 @@ def run_inference(
     all_labels, all_preds, all_probs = [], [], []
 
     for batch in dataloader:
-        dfc    = batch["dfc"].to(device,    non_blocking=True)
+        dfc    = batch["dfc"].to(device, non_blocking=True)
         labels = batch["labels"].to(device, non_blocking=True)
 
         output = model(dfc)
@@ -296,6 +304,74 @@ def run_inference(
     )
 
 
+# --- Component ablation ------------------------------------------------------
+@torch.no_grad()
+def run_ablation(
+    model: torch.nn.Module,
+    dataloader: DataLoader,
+    device: torch.device,
+    ) -> dict[str, float]:
+    """
+    Evaluate classifier accuracy under three conditions:
+
+        trajectory_only — z_pool passed to classifier, z_gnn_pool zeroed
+        gnn_only        — z_gnn_pool passed to classifier, z_pool zeroed
+        combined        — standard forward pass (both components)
+
+    This quantifies the independent contribution of ODE trajectory
+    features vs GNN connectivity embeddings to classification accuracy.
+
+    Args:
+        model:      BrainDynamicsModel in eval mode
+        dataloader: Test dataloader
+        device:     torch device
+
+    Returns:
+        dict with keys: trajectory_only, gnn_only, combined
+    """
+    results = {k: {"correct": 0, "total": 0}
+               for k in ("trajectory_only", "gnn_only", "combined")}
+
+    for batch in dataloader:
+        dfc    = batch["dfc"].to(device, non_blocking=True)
+        labels = batch["labels"].to(device, non_blocking=True)
+
+        # Full forward pass — get intermediate representations
+        output     = model(dfc)
+        z_pool     = output.z_pool       # (B, D)
+        z_gnn_pool = output.z_gnn_pool   # (B, D//2)
+
+        # Combined (standard)
+        z_combined = torch.cat([z_pool, z_gnn_pool], dim=-1)
+        logits_combined = model.classifier(z_combined)
+
+        # Trajectory-only: zero out GNN pool
+        z_traj_only = torch.cat(
+            [z_pool, torch.zeros_like(z_gnn_pool)], dim=-1
+        )
+        logits_traj = model.classifier(z_traj_only)
+
+        # GNN-only: zero out trajectory pool
+        z_gnn_only = torch.cat(
+            [torch.zeros_like(z_pool), z_gnn_pool], dim=-1
+        )
+        logits_gnn = model.classifier(z_gnn_only)
+
+        for key, logits in [
+            ("combined",        logits_combined),
+            ("trajectory_only", logits_traj),
+            ("gnn_only",        logits_gnn),
+        ]:
+            preds = logits.argmax(dim=-1)
+            results[key]["correct"] += (preds == labels).sum().item()
+            results[key]["total"]   += labels.size(0)
+
+    return {
+        k: v["correct"] / v["total"]
+        for k, v in results.items()
+    }
+
+
 # --- Bootstrap CI ------------------------------------------------------------
 def bootstrap_ci(
     y_true: np.ndarray,
@@ -304,13 +380,8 @@ def bootstrap_ci(
     n_boot: int = 1000,
     ci: float = 0.95,
     seed: int = 42,
-    ) -> tuple[float, float, float]:
-    """
-    Compute bootstrap confidence interval for a scalar metric.
-
-    Returns:
-        (mean, lower, upper)
-    """    
+) -> tuple[float, float, float]:
+    """Compute bootstrap confidence interval for a scalar metric."""
     rng    = np.random.default_rng(seed)
     n      = len(y_true)
     scores = [
@@ -364,9 +435,9 @@ def compute_metrics(
         for i in range(n_classes)
     }
 
-    acc_mean,   acc_lo,   acc_hi   = bootstrap_ci(y_true, y_pred, accuracy_score,    n_boot)
-    kappa_mean, kappa_lo, kappa_hi = bootstrap_ci(y_true, y_pred, cohen_kappa_score, n_boot)
-    mcc_mean,   mcc_lo,   mcc_hi   = bootstrap_ci(y_true, y_pred, matthews_corrcoef, n_boot)
+    _,  acc_lo,   acc_hi   = bootstrap_ci(y_true, y_pred, accuracy_score,    n_boot)
+    _,  kappa_lo, kappa_hi = bootstrap_ci(y_true, y_pred, cohen_kappa_score, n_boot)
+    _,  mcc_lo,   mcc_hi   = bootstrap_ci(y_true, y_pred, matthews_corrcoef, n_boot)
 
     return {
         "overall": {
@@ -410,8 +481,8 @@ def plot_confusion_matrix(
     class_names: list[str],
     output_dir: Path,
     ) -> None:
-    n  = len(class_names)
-    cm = confusion_matrix(y_true, y_pred)
+    n       = len(class_names)
+    cm      = confusion_matrix(y_true, y_pred)
     cm_norm = cm.astype(float) / cm.sum(axis=1, keepdims=True)
 
     fig, ax = plt.subplots(figsize=(max(7, n), max(6, n - 1)))
@@ -444,11 +515,11 @@ def plot_roc_curves(
     y_probs: np.ndarray,
     class_names: list[str],
     output_dir: Path,
-) -> None:
-    n         = len(class_names)
-    pal       = _palette(n)
-    fig, ax   = plt.subplots(figsize=(8, 7))
-    mean_fpr  = np.linspace(0, 1, 200)
+    ) -> None:
+    n          = len(class_names)
+    pal        = _palette(n)
+    fig, ax    = plt.subplots(figsize=(8, 7))
+    mean_fpr   = np.linspace(0, 1, 200)
     tprs, aucs = [], []
 
     for i, (name, color) in enumerate(zip(class_names, pal)):
@@ -481,7 +552,7 @@ def plot_per_class_metrics(
     metrics: dict,
     class_names: list[str],
     output_dir: Path,
-) -> None:
+    ) -> None:
     pc    = metrics["per_class"]
     f1    = [pc[n]["f1"]        for n in class_names]
     prec  = [pc[n]["precision"] for n in class_names]
@@ -513,7 +584,7 @@ def plot_summary_dashboard(
     metrics: dict,
     class_names: list[str],
     output_dir: Path,
-) -> None:
+    ) -> None:
     ov  = metrics["overall"]
     pc  = metrics["per_class"]
     pal = _palette(len(class_names))
@@ -579,12 +650,72 @@ def plot_summary_dashboard(
     print(f"  Saved: {path}")
 
 
+def plot_ablation(
+    ablation: dict[str, float],
+    output_dir: Path,
+    ) -> None:
+    """
+    Bar chart comparing trajectory-only, GNN-only, and combined accuracy.
+
+    Visualises the independent contribution of each classifier input
+    component and the gain from combining them.
+    """
+    labels = [
+        "Trajectory only\n(ODE features)",
+        "GNN only\n(FC embedding)",
+        "Combined\n(full model)",
+    ]
+    values = [
+        ablation["trajectory_only"],
+        ablation["gnn_only"],
+        ablation["combined"],
+    ]
+    colors = [PALETTE[0], PALETTE[1], PALETTE[2]]
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    bars = ax.bar(labels, values, color=colors, alpha=0.85, width=0.5)
+    ax.set_ylim(0, 1.12)
+    ax.set_ylabel("Accuracy")
+    ax.set_title(
+        "Component Ablation: Trajectory vs GNN vs Combined",
+        fontweight="bold",
+    )
+
+    for bar, val in zip(bars, values):
+        ax.text(
+            bar.get_x() + bar.get_width() / 2,
+            val + 0.012,
+            f"{val:.4f}",
+            ha="center", va="bottom", fontsize=11, fontweight="bold",
+        )
+
+    # Annotate gain from combining
+    gain = ablation["combined"] - max(
+        ablation["trajectory_only"], ablation["gnn_only"]
+    )
+    ax.annotate(
+        f"+{gain:.4f} vs best single",
+        xy=(2, ablation["combined"]),
+        xytext=(1.5, ablation["combined"] + 0.06),
+        arrowprops=dict(arrowstyle="->", color="black"),
+        fontsize=10, color="black",
+    )
+
+    fig.tight_layout()
+    path = output_dir / "ablation_comparison.png"
+    fig.savefig(path, dpi=300)
+    plt.close(fig)
+    print(f"  Saved: {path}")
+
+
 # --- Report ------------------------------------------------------------------
 def save_report(
     metrics: dict,
     class_names: list[str],
+    ablation: dict[str, float],
     output_dir: Path,
 ) -> None:
+    metrics["ablation"] = ablation
     json_path = output_dir / "metrics.json"
     with open(json_path, "w") as f:
         json.dump(metrics, f, indent=2)
@@ -624,7 +755,15 @@ def save_report(
             f"{m['auc_roc']:>6.4f} "
             f"{m['support']:>5d}"
         )
-    txt += ["", "=" * 60]
+    txt += [
+        "",
+        "--- Component Ablation ---",
+        f"  Trajectory only (ODE features) : {ablation['trajectory_only']:.4f}",
+        f"  GNN only        (FC embedding)  : {ablation['gnn_only']:.4f}",
+        f"  Combined        (full model)    : {ablation['combined']:.4f}",
+        "",
+        "=" * 60,
+    ]
 
     summary = "\n".join(txt)
     print("\n" + summary)
@@ -706,13 +845,20 @@ def main(args):
         y_true, y_pred, y_probs, class_names, n_boot=1000
     )
 
+    print("Running component ablation ...")
+    ablation = run_ablation(model, dataloader, device)
+    print(f"  Trajectory only : {ablation['trajectory_only']:.4f}")
+    print(f"  GNN only        : {ablation['gnn_only']:.4f}")
+    print(f"  Combined        : {ablation['combined']:.4f}")
+
     print("\nGenerating figures ...")
     plot_confusion_matrix(y_true, y_pred, class_names, output_dir)
     plot_roc_curves(y_true, y_probs, class_names, output_dir)
     plot_per_class_metrics(metrics, class_names, output_dir)
     plot_summary_dashboard(metrics, class_names, output_dir)
+    plot_ablation(ablation, output_dir)
 
-    save_report(metrics, class_names, output_dir)
+    save_report(metrics, class_names, ablation, output_dir)
     print(f"\nAll results saved to: {output_dir}/")
 
 
