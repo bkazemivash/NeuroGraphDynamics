@@ -1,0 +1,88 @@
+# -----------------------------------------------------------------------------
+# Brain Dynamics Classifier — (Neural ODE | Neural SDE)
+# -----------------------------------------------------------------------------
+
+
+EXPERIMENT:
+  tag:           BDC_ODE_E110        # experiment identifier — used for
+                                     # checkpoint and log subdirectory names
+  save_model:    True                # save best checkpoint (by val loss)
+  use_wandb:     False               # set True to enable WandB logging
+  wandb_project: brain-dynamics-ode  # WandB project name (if use_wandb=True)
+
+# --- Dataset ----------------------------------------------------
+# Passed as **kwargs to DynamicFunctionalConnectivityDataset
+DATASET:
+  root_dir:        null    # root prefix for File_Path column; null = absolute
+  normalize_age:   True    # normalize age to [0, 1]
+  max_timepoints:  147     # truncate to emotion task length (shortest HCP task)
+                           # ensures scalar trajectory features are comparable
+                           # across all classes — set null for uniform T
+
+# --- Model ------------------------------------------------------
+# Passed as **kwargs to BrainDynamicsModel
+MODEL:
+  engine:            ode    # 'ode' = Scenario 1 | 'sde' = Scenario 2
+
+  # Data dimensions
+  n_rois:            100    # number of brain ROIs (parcellation nodes)
+  z_dim:             256    # GNN output / latent state dimension (was 128)
+  n_classes:         8      # 7 HCP tasks + rest | 3 HCP tasks + rest
+
+  # Spatial GNN encoder
+  gnn_hidden_dim:    128    # GATv2 hidden width (was 64)
+  gnn_layers:        4      # number of GAT layers
+  gnn_heads:         4      # attention heads per GAT layer
+  gnn_dropout:       0.2    # GAT dropout
+  gnn_edge_threshold: 0.2   # prune |FC| edges below this value; null = keep all
+  gnn_chunk_size:    384    # temporal chunk size for graph construction
+                            # reduce if OOM during GNN forward pass
+
+  # Z0 encoder  (z_gnn[:, 0] → initial condition z0)
+  z0_hidden_dim:     256    # matched to z_dim
+  z0_depth:          2
+
+  # ODE trajectory integrator
+  de_hidden_dim:     512    # dynamics MLP hidden width (was 256) 
+  de_depth:          2      # dynamics MLP depth
+  de_augment_time:   False  # True = time-conditioned AugmentedODEFunc
+  de_use_adjoint:    False  # adjoint gradient (memory-efficient backprop)
+  de_method:         dopri5 # ODE solver: dopri5 | euler | rk4 | midpoint
+  de_sde_method:     euler  # unused for ODE engine — kept for config symmetry
+  de_sde_dt:         0.05   # unused for ODE engine
+  de_sde_samples:    1      # unused for ODE engine
+
+  # Trajectory feature extractor
+  feat_hidden_dim:   512    # state stream MLP hidden width (was 256)
+  feat_depth:        2      # state stream MLP depth
+
+  # MLP classifier
+  clf_hidden_dim:    512
+  clf_depth:         2
+  clf_dropout:       0.5
+
+# --- Training -----------------------------------------------------
+TRAIN:
+  epochs:        150        # gives OneCycleLR decay phase more room
+  batch_size:    16         # halved to offset larger z_dim activations
+                            # effective batch = 16 × 8 GPUs = 128
+  workers:       8
+  use_amp:       True       # mixed precision (float16); disable if instability
+  patience:      20         # early stopping
+
+  # Optimiser (AdamW)
+  base_lr:       2.0e-4
+  weight_decay:  1.0e-4
+
+  # Scheduler: OneCycleLR — stepped per batch, warmup built in
+  # (step_lr removed — not used by OneCycleLR)
+
+  # Loss weights
+  lambda_con:    0.2        # GNN contrastive loss weight
+  lambda_fit:    0.3        # trajectory fit — base value, annealed in train.py
+                            # epochs 1-20:   full 0.3  (GNN geometric scaffold)
+                            # epochs 21-100: decays 0.3 → 0.03 (ODE freedom)
+  lambda_align:  0.3        # cross-modal contrastive — semantic alignment
+                            # replaces geometric L_fit as it anneals away
+  lambda_kl:     0.0        # KL diffusion weight (unused for ODE — set 0.0)
+  temperature:   0.1        # NT-Xent contrastive temperature
