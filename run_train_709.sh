@@ -10,7 +10,7 @@ set -eo pipefail
 
 # --- Config -----------------------------------------------
 PROJECT_DIR="/gs/gsfs0/users/bkazemivas/Projects/NeuroGraphDynamics"
-CONFIG_FILE="$PROJECT_DIR/config/config_gnn_ode.yaml"
+CONFIG_FILE="$PROJECT_DIR/config/config_gnn_de.yaml"
 DATASET_FILE="$PROJECT_DIR/data/ya_train_set.parquet"
 SAVE_DIR="$PROJECT_DIR/experiments/checkpoints"
 LOG_DIR="$PROJECT_DIR/experiments/log"
