@@ -300,11 +300,15 @@ def main(args):
         )
         logging.info(f"Trainable parameters: {n_params:,}")
 
+    # Base lambda_fit from config — annealed per epoch in training loop.
+    base_lambda_fit = float(conf.TRAIN.get("lambda_fit", 0.1))
+
     criterion = ModelLoss(
-        lambda_con=float(conf.TRAIN.get("lambda_con",  0.1)),
-        lambda_fit=float(conf.TRAIN.get("lambda_fit",  0.1)),
-        lambda_kl=float(conf.TRAIN.get("lambda_kl",   0.01)),
-        temperature=float(conf.TRAIN.get("temperature", 0.07)),
+        lambda_con=float(conf.TRAIN.get("lambda_con",    0.1)),
+        lambda_fit=base_lambda_fit,
+        lambda_align=float(conf.TRAIN.get("lambda_align", 0.0)),
+        lambda_kl=float(conf.TRAIN.get("lambda_kl",      0.01)),
+        temperature=float(conf.TRAIN.get("temperature",  0.07)),
     )
 
     # n_epochs defined here so OneCycleLR can reference it
@@ -352,6 +356,12 @@ def main(args):
 
     for epoch in range(n_epochs):
         t_epoch = time.time()
+
+        # Anneal lambda_fit: full value for first 20 epochs (GNN scaffold),
+        # then decay to 10% by epoch 100 — giving the ODE geometric guidance
+        # early and semantic freedom late as L_align takes over alignment.
+        anneal  = max(0.1, 1.0 - max(0, epoch - 20) / 80.0)
+        criterion.lambda_fit = base_lambda_fit * anneal
 
         if is_distributed():
             train_sampler.set_epoch(epoch)
