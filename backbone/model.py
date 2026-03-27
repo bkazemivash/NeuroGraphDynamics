@@ -8,13 +8,16 @@ Neural ODE and Neural SDE trajectory integrators.
 
 Pipeline:
     fc_seq (B,T,R,R)
-        → SpatialGNNEncoder             z_gnn  (B, T, D)
-        → Z0Encoder                     z0     (B, D)
+        → SpatialGNNEncoder             z_gnn   (B, T, D)
+        → Z0Encoder                     z0      (B, D)
         → NeuralODE  [Scenario 1]  ─┐
           NeuralSDE  [Scenario 2]  ─┴→  z_traj  (B, T, D)
-        → TrajectoryFeatureExtractor    z_feat (B, D)
-        → concat(z_pool, z_gnn_pool)    z_comb (B, D + D//2)
-        → MLP classifier                logits (B, n_classes)
+        → TrajectoryFeatureExtractor    z_pool  (B, D)
+        → concat(z_pool, z_gnn_pool)    z_comb  (B, D + D//2)
+        → MLP classifier                logits  (B, n_classes)
+
+    TrajectoryFeatureExtractor state stream uses phase decomposition
+    (early / mid / late) + variance — 4×D inputs vs previous 3×D.
 
 The only difference between scenario 1 and 2 is the trajectory
 integrator — all other blocks are identical. This makes cross-scenario
@@ -109,28 +112,34 @@ class TrajectoryFeatureExtractor(nn.Module):
 
     Two independent projection streams, then addition:
         scalar_stream:  (B, 8)  → Linear(8, D)   → (B, D)  ─┐
-        state_stream:   (B, 3D) → MLP(3D, D)     → (B, D)  ─┴→ sum → (B, D)
+        state_stream:   (B, 4D) → MLP(4D, D)     → (B, D)  ─┴→ sum → (B, D)
 
     Each stream projects to the same dimension D, so their contributions
     are equal at initialisation. The model can learn to weight them
     differently, but neither can dominate purely by dimensionality.
 
     Scalar features (B, 8):
-    ┌─────────────────┬────────────────────────────────────────────────────┐
-    │ path_length     │ Σ_t ‖z(t+1)-z(t)‖     total state-space distance   │
-    │ displacement    │ ‖z(T)-z(0)‖            net drift over the trial    │
-    │ tortuosity      │ path_length/(disp+ε)   winding vs. direct path     │
-    │ mean_speed      │ path_length / T        avg rate of state change    │
-    │ mean_curvature  │ mean ‖Δz‖              avg step size               │
-    │ mean_accel      │ mean ‖Δ²z‖             avg velocity change         │
-    │ peak_excursion  │ max_t ‖z(t)-z̄‖        max transient departure      │
-    │ temporal_asym   │ speed_1st - speed_2nd  acceleration vs deceleration│
-    └─────────────────┴────────────────────────────────────────────────────┘
+    ┌─────────────────┬─────────────────────────────────────────────────────┐
+    │ path_length     │ Σ_t ‖z(t+1)-z(t)‖      total state-space distance   │
+    │ displacement    │ ‖z(T)-z(0)‖            net drift over the trial     │
+    │ tortuosity      │ path_length/(disp+ε)   winding vs. direct path      │
+    │ mean_speed      │ path_length / T        avg rate of state change     │
+    │ mean_curvature  │ mean ‖Δz‖              avg step size                │
+    │ mean_accel      │ mean ‖Δ²z‖             avg velocity change          │
+    │ peak_excursion  │ max_t ‖z(t)-z̄‖         max transient departure      │
+    │ temporal_asym   │ speed_1st - speed_2nd  acceleration vs deceleration │
+    └─────────────────┴─────────────────────────────────────────────────────┘
 
-    State summary features (B, 3·D):
-        mean_state  — temporal mean z̄           captures avg brain state
-        start_state — z(0)                       state at trial onset
-        end_state   — z(T)                       state at trial offset
+    State summary features (B, 4·D):
+        early_state — mean of first T//3 steps   encoding / stimulus onset
+        mid_state   — mean of middle T//3 steps  maintenance / processing
+        late_state  — mean of last T//3 steps    response / retrieval
+        var_state   — per-dim variance           trajectory spread / dynamics
+
+    Phase decomposition (early/mid/late) is motivated by the temporal
+    structure of cognitive tasks — WM encoding, maintenance and retrieval
+    unfold sequentially and are captured as distinct trajectory phases.
+    Variance captures how much the brain state evolves over the trial.
 
     Output: (B, out_dim)  — sum of both projected streams.
 
@@ -162,8 +171,9 @@ class TrajectoryFeatureExtractor(nn.Module):
         # for post-hoc analysis.
         self.scalar_stream = nn.Linear(self.N_SCALARS, out_dim)
 
-        # State stream: full MLP (3.D → out_dim)
-        self.state_stream = MLP(3 * z_dim, hidden_dim, out_dim, depth=depth)
+        # State stream: full MLP (4.D → out_dim)
+        # Inputs: early_state, mid_state, late_state, var_state
+        self.state_stream = MLP(4 * z_dim, hidden_dim, out_dim, depth=depth)
 
     def forward(self, z_traj: torch.Tensor) -> torch.Tensor:
         """
@@ -203,18 +213,23 @@ class TrajectoryFeatureExtractor(nn.Module):
              mean_curv, mean_accel, peak_excursion, temporal_asym], dim=-1
         )                                                                # (B,8)
 
-        # --- 3 state vectors -----------------------------------        
-        mean_state  = mean_state_kd.squeeze(1)   # (B, D)
-        start_state = z_traj[:, 0]               # (B, D)
-        end_state   = z_traj[:, -1]              # (B, D)
+        # --- Phase decomposition + variance ----------------------
+        # Divide trajectory into thirds to capture encoding / maintenance /
+        # retrieval phases — directly motivated by WM temporal structure.
+        # Variance captures how much the brain state evolves over the trial.
+        third       = T // 3
+        early_state = z_traj[:, :third].mean(dim=1)             # (B, D)
+        mid_state   = z_traj[:, third:2*third].mean(dim=1)      # (B, D)
+        late_state  = z_traj[:, 2*third:].mean(dim=1)           # (B, D)
+        var_state   = z_traj.var(dim=1)                         # (B, D)
         states = torch.cat(
-            [mean_state, start_state, end_state], 
+            [early_state, mid_state, late_state, var_state],
             dim=-1
-        )                                        # (B,3D)
+        )                                                       # (B, 4D)
 
         # --- Dual-stream projection + sum ----------------------
         return (self.scalar_stream(scalars) +
-                self.state_stream(states))       # (B, D)
+                self.state_stream(states))                      # (B, D)
 
 
 class BrainDynamicsModel(nn.Module):
@@ -360,8 +375,7 @@ class BrainDynamicsModel(nn.Module):
         )
 
         # Contrastive projection head: GNN pool → (B, D//2)
-        # Absorbs collapse pressure from L_con, keeping backbone free to
-        # learn discriminative features for classification.
+        # Used only for optional L_con supervision — not fed to classifier.
         self.con_projector = nn.Sequential(
             nn.Linear(z_dim, z_dim),
             nn.ReLU(),
@@ -429,13 +443,13 @@ class BrainDynamicsModel(nn.Module):
 if __name__ == "__main__":
     import time
     from .losses import ModelLoss
-    # --- Smoke tests -----------------------------------
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
 
     print(f"\n{'='*60}")
-    print(f" 🚨 model.py  —  smoke tests  ({device})")
+    print(f" 🚨 Smoke tests - model.py  ({device})")
     print(f"{'='*60}\n")
 
     B, T, R, C = 4, 20, 100, 8
@@ -461,10 +475,10 @@ if __name__ == "__main__":
         assert out.z_gnn_pool.shape == (B, 32), f"z_gnn_pool: {out.z_gnn_pool.shape}"
         assert out.z_gnn.shape      == (B, T, 64), f"z_gnn: {out.z_gnn.shape}"
         assert out.z_traj.shape     == (B, T, 64), f"z_traj: {out.z_traj.shape}"
-        print(f"  logits:   {out.logits.shape}  ✓")
-        print(f"  z_pool:   {out.z_pool.shape}  ✓")
-        print(f"  z_gnn_pool:{out.z_gnn_pool.shape}  ✓")
-        print(f"  z_traj:   {out.z_traj.shape}  ✓")
+        print(f"  logits:    {out.logits.shape}  ✓  (trajectory-only classifier)")
+        print(f"  z_pool:    {out.z_pool.shape}  ✓")
+        print(f"  z_gnn_pool:{out.z_gnn_pool.shape}  ✓  (contrastive only)")
+        print(f"  z_traj:    {out.z_traj.shape}  ✓")
 
         if engine == "sde":
             assert out.diffusion is not None and out.diffusion.shape == (B, T, 64)
