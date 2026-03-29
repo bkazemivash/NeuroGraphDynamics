@@ -11,7 +11,7 @@ set -eo pipefail
 # --- Config -----------------------------------------------
 PROJECT_DIR="/gs/gsfs0/users/bkazemivas/Projects/NeuroGraphDynamics"
 CONFIG_FILE="$PROJECT_DIR/config/config_gnn_de.yaml"
-DATASET_FILE="$PROJECT_DIR/data/ya_train_set.parquet"
+DATASET_FILE="$PROJECT_DIR/data/aging_train_set.parquet"
 SAVE_DIR="$PROJECT_DIR/experiments/checkpoints"
 LOG_DIR="$PROJECT_DIR/experiments/log"
 NUM_GPUS=8
