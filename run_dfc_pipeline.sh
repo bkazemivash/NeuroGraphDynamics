@@ -2,18 +2,29 @@
 # =============================================================================
 # run_dfc.sh — SLURM dFC Pipeline Script
 # =============================================================================
-# Computes dynamic functional connectivity matrices for HCP subjects.
+# Computes dynamic functional connectivity matrices for HCP subjects
+# using dfc_pipeline.py. Supports cortical-only and cortical+subcortical
+# atlas modes.
 #
 # Usage:
-#   Edit the four variables in the "Configuration" block below, then:
+#   Edit the configuration block below, then:
 #       sbatch run_dfc.sh
 #
 # Configuration variables:
-#   DATASET    : 'ya' for HCP Young Adults, 'aging' for HCP Aging
-#   CONDITION  : HCP condition string — run dfc_pipeline.py --list-conditions
-#                to see valid options for your dataset
+#   DATASET    : 'ya' for HCP Young Adults | 'aging' for HCP Aging
+#   CONDITION  : HCP condition string — run:
+#                    python lib/dfc_pipeline.py --list-conditions --dataset <DATASET>
+#                to see valid options
 #   HCP_ROOT   : Root directory containing subject folders
 #   OUTPUT_DIR : Directory where dFC .npy files will be saved
+#   ATLAS      : 'cortical' — Schaefer 100 only (default)
+#                'merged'   — Schaefer 100 + Melbourne Scale I (116 ROIs)
+#   ATLAS_IMG  : Path to pre-merged NIfTI. Required when ATLAS=merged,
+#                ignored when ATLAS=cortical.
+#                File: Schaefer2018_100Parcels_7Networks_order_
+#                      Tian_Subcortex_S1_MNI152NLin6Asym_2mm.nii.gz
+#                Download: https://github.com/yetianmed/subcortex
+#                    Group-Parcellation/3T/Cortex-Subcortex/MNIvolumetric/
 #
 # Array range:
 #   Update --array to match your subject count:
@@ -22,22 +33,26 @@
 #
 # Author: Behnam Kazemivash
 # =============================================================================
-
-#SBATCH --job-name=HCP_dFC_PC_Verify
+#SBATCH --job-name=HCP_dFC_PC_WM
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=8
 #SBATCH --partition=ht
 #SBATCH --time=04:00:00
 #SBATCH --mem=128G
-#SBATCH --array=700-705
-#SBATCH --output=experiments/log/temp/out_%x_%A_%a.log
+#SBATCH --array=0-1066
+#SBATCH --output=/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/Behnam/HCPv2/log/out_%x_%A_%a.log
 
 # --- Edit configuration before submitting ------------------------------------
 DATASET="ya"
 CONDITION="tfMRI_WM_LR"
 HCP_ROOT="/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/HCP-YA/task-fMRI"
-OUTPUT_DIR="/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/Behnam/HCP/TestAndVerify"
+OUTPUT_DIR="/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/Behnam/HCPv2/HCP-YA"
+
+# --- ATLAS="cortical"
+# --- ATLAS_IMG=""
+ATLAS="merged"
+ATLAS_IMG="/gs/gsfs0/users/bkazemivas/Projects/NeuroGraphDynamics/data/Schaefer2018_100Parcels_7Networks_order_Tian_Subcortex_S1_MNI152NLin6Asym_2mm.nii.gz"
 # -----------------------------------------------------------------------------
 
 source ~/setup.sh
@@ -53,15 +68,17 @@ SUBJECT="${SUBJECTS[$SLURM_ARRAY_TASK_ID]}"
 
 echo ""
 
-python -u lib/dfc_pipeline.py \
-    --root      "$HCP_ROOT"   \
-    --subject   "$SUBJECT"    \
-    --dataset   "$DATASET"    \
-    --condition "$CONDITION"  \
-    --mode      dynamic       \
-    --metric    PC            \
-    --window    30            \
-    --stride    1             \
-    --n-rois    100           \
-    --output    "$OUTPUT_DIR" \
+python -u lib/dfc_pipeline.py  \
+    --root       "$HCP_ROOT"   \
+    --subject    "$SUBJECT"    \
+    --dataset    "$DATASET"    \
+    --condition  "$CONDITION"  \
+    --mode       dynamic       \
+    --metric     PC            \
+    --window     30            \
+    --stride     1             \
+    --n-rois     100           \
+    --atlas      "$ATLAS"      \
+    --atlas-img  "$ATLAS_IMG"  \
+    --output     "$OUTPUT_DIR" \
     --gradient
