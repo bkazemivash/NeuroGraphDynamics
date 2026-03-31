@@ -4,7 +4,7 @@
 
 
 EXPERIMENT:
-  tag:           BDC_ODE_E110        # experiment identifier — used for
+  tag:           BDC_ODE_E300        # experiment identifier — used for
                                      # checkpoint and log subdirectory names
   save_model:    True                # save best checkpoint (by val loss)
   use_wandb:     False               # set True to enable WandB logging
@@ -15,9 +15,10 @@ EXPERIMENT:
 DATASET:
   root_dir:        null    # root prefix for File_Path column; null = absolute
   normalize_age:   True    # normalize age to [0, 1]
-  max_timepoints:  147     # truncate to emotion task length (shortest HCP task)
-                           # ensures scalar trajectory features are comparable
-                           # across all classes — set null for uniform T
+  max_timepoints:  147     # truncate to emotion/vismotor task length
+                           # (shortest HCP task) ensures scalar trajectory
+                           # features are comparable across all classes — set 
+                           # null for uniform T
 
 # --- Model ------------------------------------------------------
 # Passed as **kwargs to BrainDynamicsModel
@@ -68,7 +69,7 @@ TRAIN:
                             # effective batch = 16 × 8 GPUs = 128
   workers:       8
   use_amp:       True       # mixed precision (float16); disable if instability
-  patience:      20         # early stopping
+  patience:      25         # early stopping
 
   # Optimiser (AdamW)
   base_lr:       2.0e-4
@@ -78,11 +79,9 @@ TRAIN:
   # (step_lr removed — not used by OneCycleLR)
 
   # Loss weights
-  lambda_con:    0.2        # GNN contrastive loss weight
-  lambda_fit:    0.3        # trajectory fit — base value, annealed in train.py
-                            # epochs 1-20:   full 0.3  (GNN geometric scaffold)
-                            # epochs 21-100: decays 0.3 → 0.03 (ODE freedom)
-  lambda_align:  0.3        # cross-modal contrastive — semantic alignment
-                            # replaces geometric L_fit as it anneals away
-  lambda_kl:     0.0        # KL diffusion weight (unused for ODE — set 0.0)
+  lambda_con:    0.2        # GNN contrastive — halved from E112 (0.2)
+  lambda_fit:    0.05       # minimal geometric floor — same as E112
+                            # annealed in train.py: 0.05 → 0.005 by epoch 100
+  lambda_align:  0.5        # cross-modal semantic alignment
+  lambda_kl:     0.0        # KL diffusion weight (unused for ODE)
   temperature:   0.1        # NT-Xent contrastive temperature
