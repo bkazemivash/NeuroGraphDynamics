@@ -40,9 +40,9 @@ class DynamicFunctionalConnectivityDataset(Dataset):
         max_timepoints to the shortest task length so that all scalar
         trajectory features are comparable across classes.
 
-        HCP-YA      multi-task: max_timepoints=118  (emotion)
+        HCP-YA      multi-task: max_timepoints=147  (emotion)
         HCP-Aging   multi-task: max_timepoints=155  (vismotor)
-        HCP-Merged  regression: max_timepoints=  (rest)
+        HCP-Merged  regression: max_timepoints=449  (rest)
 
         Truncation takes the FIRST max_timepoints windows — preserving
         onset-locked dynamics.
