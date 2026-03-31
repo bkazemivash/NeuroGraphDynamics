@@ -52,7 +52,7 @@ OUTPUT_DIR="/path_to_folder/HCP-YA"
 # --- ATLAS="cortical"
 # --- ATLAS_IMG=""
 ATLAS="merged"
-ATLAS_IMG="/gs/gsfs0/users/bkazemivas/Projects/NeuroGraphDynamics/data/Schaefer2018_100Parcels_7Networks_order_Tian_Subcortex_S1_MNI152NLin6Asym_2mm.nii.gz"
+ATLAS_IMG="/path_to_folder/NeuroGraphDynamics/data/Schaefer2018_100Parcels_7Networks_order_Tian_Subcortex_S1_MNI152NLin6Asym_2mm.nii.gz"
 # -----------------------------------------------------------------------------
 
 source ~/setup.sh
