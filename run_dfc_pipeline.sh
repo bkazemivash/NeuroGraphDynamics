@@ -29,7 +29,7 @@
 # Array range:
 #   Update --array to match your subject count:
 #       HCP-YA    : --array=0-1066  (~1067 subjects)
-#       HCP-Aging : --array=0-699   (~700  subjects)
+#       HCP-Aging : --array=0-2213   (~700  subjects, V1..V3)
 #
 # Author: Behnam Kazemivash
 # =============================================================================
@@ -41,13 +41,13 @@
 #SBATCH --time=04:00:00
 #SBATCH --mem=128G
 #SBATCH --array=0-1066
-#SBATCH --output=/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/Behnam/HCPv2/log/out_%x_%A_%a.log
+#SBATCH --output=/path_to_folder/out_%x_%A_%a.log
 
 # --- Edit configuration before submitting ------------------------------------
 DATASET="ya"
 CONDITION="tfMRI_WM_LR"
-HCP_ROOT="/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/HCP-YA/task-fMRI"
-OUTPUT_DIR="/gs/gsfs0/users/david_zhu_lab/OpenSourceDatasets/Behnam/HCPv2/HCP-YA"
+HCP_ROOT="/path_to_folder/HCP-YA/task-fMRI"
+OUTPUT_DIR="/path_to_folder/HCP-YA"
 
 # --- ATLAS="cortical"
 # --- ATLAS_IMG=""
