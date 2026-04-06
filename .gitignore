@@ -44,16 +44,20 @@ ENV/
 # Project-Specific: Logs, Data, and Tests
 # ===================================
 experiments/checkpoints/*
-experiments/log/*
-experiments/results/*
-
 !experiments/checkpoints/.gitkeep
+
+experiments/log/*
 !experiments/log/.gitkeep
+
+experiments/results/*
 !experiments/results/.gitkeep
+
+experiments/analysis/*
+!experiments/analysis/.gitkeep
 
 data/*
 !data/*.md
-NOTES.md
+
 test/
 
 # ===================================
