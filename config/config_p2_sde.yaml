@@ -1,0 +1,73 @@
+# -----------------------------------------------------------------------------
+# GNN topology + coupled latent SDE over network units
+# Joint HCP-YA + HCP-Aging model, 116-ROI cortico-subcortical atlas
+#
+#   python train.py -c config/config_p2_sde.yaml \
+#       -t data/ya_train_set_v2.parquet data/aging_train_set_v2.parquet \
+#       -s ./ckpt -l ./logs
+# -----------------------------------------------------------------------------
+
+EXPERIMENT:
+  tag:           P2_SDE_J116
+  save_model:    True
+  use_wandb:     False
+  wandb_project: brain-dynamics-sde
+
+# --- Dataset -----------------------------------------------------------------
+# Passed as **kwargs to DynamicFunctionalConnectivityDataset
+# (two parquets: HCP-YA first, HCP-Aging second; cohort TRs from hcp_registry)
+DATASET:
+  root_dir:        null
+  normalize_age:   True
+  max_timepoints:  147          # windows on the common grid (YA EMOTION length)
+  tr_common:       0.72         # seconds between windows on the common grid
+  age_range:       [22.0, 90.0] # fixed joint normalization (data: 22-90)
+
+# --- Model -------------------------------------------------------------------
+MODEL:
+  arch:               network_sde
+  n_rois:             116
+
+  # GNN (topology)
+  gnn_hidden_dim:     64
+  gnn_layers:         3
+  gnn_heads:          4
+  gnn_dropout:        0.2
+  gnn_edge_threshold: 0.2    # message passing only; B(t) and tokens use full C
+  gnn_chunk_size:     384
+  gnn_out_dim:        64     # node / unit embedding size
+
+  unit_emb_dim:       16     # network-identity embedding e_k
+
+  # Latent SDE (temporal dynamics)
+  latent_dim:         32     # state per unit (K = 22 → 704-dim system)
+  ctx_dim:            32
+  sde_hidden_dim:     128
+  msg_dim:            32
+  window_dt:          0.72   # must equal DATASET.tr_common
+  sde_dt:             0.72   # Euler-Maruyama step (s); 0.36 = 2 steps/window
+  sde_method:         euler
+  sigma_min:          1.0e-3
+  n_samples_train:    1
+  n_samples_eval:     4
+
+  # Tokens and readout
+  temporal_emb_dim:   32
+  readout_hidden_dim: 64
+  rep_dropout:        0.25
+
+# --- Training ----------------------------------------------------------------
+TRAIN:
+  epochs:           150
+  batch_size:       16
+  workers:          8
+  use_amp:          False    # NEVER enable — GATv2 NaN under float16
+  patience:         30
+  base_lr:          2.0e-4
+  weight_decay:     1.0e-4
+
+  lambda_rec:       1.0      # B(t) reconstruction (SDE paths + GNN states)
+  beta_max:         1.0      # KL weight after warm-up
+  kl_warmup_epochs: 20
+  lambda_con:       0.0      # within-cohort contrastive; 0 = off
+  temperature:      0.1
