@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+import torch
 
 from conftest import R
 from lib.data_io import DynamicFunctionalConnectivityDataset as DFCDataset
@@ -42,3 +43,42 @@ def test_joint_time_grid_interpolation(cohort_parquets):
 def test_tr_common_requires_max_timepoints(cohort_parquets):
     with pytest.raises(ValueError):
         DFCDataset(list(cohort_parquets), tr_common=0.72)
+
+
+def test_crop_onset_and_random(cohort_parquets):
+    """Window i of class c has value (i + c)/1000 (HCP-YA on the common grid)."""
+    full = DFCDataset(list(cohort_parquets), max_timepoints=20, tr_common=0.72)
+    on = DFCDataset(list(cohort_parquets), max_timepoints=20, tr_common=0.72, crop_len=8)
+    rd = DFCDataset(list(cohort_parquets), max_timepoints=20, tr_common=0.72,
+                    crop_len=8, crop_mode="random")
+    i_ya = int(np.where(full.data["Cohort"].values == 0)[0][0])
+    i_ag = int(np.where(full.data["Cohort"].values == 1)[0][0])
+    for i in (i_ya, i_ag):
+        f, o = full[i], on[i]
+        assert o[0].shape[0] == 8 and torch.equal(o[0], f[0][:8])   # onset = first windows
+        assert o[1:] == f[1:]                                      # labels, ages, ids, cohort
+    c = int(full.data.iloc[i_ya]["State"])
+    starts = set()
+    for _ in range(30):
+        x = rd[i_ya][0]
+        s0 = round(float(x[0, 0, 1]) * 1000) - c
+        assert 0 <= s0 <= 12 and torch.equal(x, full[i_ya][0][s0:s0 + 8])
+        starts.add(s0)
+    assert len(starts) > 1
+
+
+def test_no_crop_is_unchanged(cohort_parquets):
+    ya, _ = cohort_parquets
+    a, b = DFCDataset(ya, max_timepoints=10), DFCDataset(ya, max_timepoints=10, crop_len=None)
+    for i in range(len(a)):
+        assert torch.equal(a[i][0], b[i][0]) and a[i][1:] == b[i][1:]
+
+
+def test_crop_validation(cohort_parquets):
+    ya, _ = cohort_parquets
+    with pytest.raises(ValueError):
+        DFCDataset(ya, crop_len=5)                      # needs max_timepoints
+    with pytest.raises(ValueError):
+        DFCDataset(ya, max_timepoints=10, crop_len=11)
+    with pytest.raises(ValueError):
+        DFCDataset(ya, max_timepoints=10, crop_len=5, crop_mode="middle")

@@ -15,24 +15,23 @@ R, K = 116, 22          # 116-ROI atlas, 22 network units
 
 
 def sym_fc(*shape):
-    """Random symmetric correlation-like tensor in 
-    (-1, 1), shape (..., R, R)."""
+    """Random symmetric correlation-like tensor in (-1, 1), 
+    shape (..., R, R)."""
     x = torch.tanh(torch.randn(*shape))
     return (x + x.transpose(-1, -2)) / 2
 
 
 @pytest.fixture
 def small_model():
-    """Factory for a tiny NetworkSDEModel (CPU-fast)."""
-    from backbone.model_network_sde import NetworkSDEModel
+    """Factory for a tiny NetworkDynamicsClassifier (CPU-fast)."""
+    from backbone.model_network_sde import NetworkDynamicsClassifier
 
     def make(**kw):
         cfg = dict(gnn_hidden_dim=8, gnn_layers=2, gnn_heads=2, gnn_out_dim=8,
-                   unit_emb_dim=4, latent_dim=4, ctx_dim=4, sde_hidden_dim=16,
-                   msg_dim=4, temporal_emb_dim=4, readout_hidden_dim=8,
-                   gnn_chunk_size=64, n_samples_eval=2)
+                   unit_emb_dim=4, latent_dim=3, cond_dim=4, drift_hidden_dim=16,
+                   msg_dim=4, gnn_chunk_size=64, lags=(1, 2))
         cfg.update(kw)
-        return NetworkSDEModel(**cfg)
+        return NetworkDynamicsClassifier(**cfg)
     return make
 
 
