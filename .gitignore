@@ -41,24 +41,20 @@ ENV/
 .directory
 
 # ===================================
-# Project-Specific: Logs, Data, and Tests
+# Local paths (keep .env.example)
 # ===================================
-log/checkpoints/*
-log/logfiles/*
-log/results/*
+.env
+!.env.example
 
-!log/checkpoints/.gitkeep
-!log/logfiles/.gitkeep
-!log/results/.gitkeep
+# ===================================
+# Project-Specific: experiments, Data
+# ===================================
+experiments/
 
 data/*
-<<<<<<< HEAD
-!data/*.sh
-=======
->>>>>>> origin/master
 !data/*.md
 
-test/
+temp/
 
 # ===================================
 # Miscellaneous
