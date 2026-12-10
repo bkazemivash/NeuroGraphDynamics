@@ -7,7 +7,7 @@ from conftest import ROOT
 
 sys.path.insert(0, f"{ROOT}/scripts")
 from eval_common import (                                # noqa: E402
-    cohort_predictions, permutation_pvalues, TimingShiftDataset,
+    ablate_conditions, cohort_predictions, permutation_pvalues, TimingShiftDataset,
 )
 
 COHORT_CLASSES = [list(range(8)), list(range(8, 12))]
@@ -75,3 +75,30 @@ def test_timing_shift_with_crop(cohort_parquets):
     assert any(torch.equal(x, full[s:s + 60]) for s in range(41))
     st = TimingShiftDataset(ds, "start", draw=1, seed=0)
     assert st.room(i_ya) == 150 - 60 and st.room(i_ag) == 0
+
+
+def test_ablate_conditions(small_model):
+    torch.manual_seed(0)
+    cc = [list(range(8)), list(range(8, 12))]
+    m = small_model(condition_coupling=True).eval()
+    with torch.no_grad():
+        m.dynamics.raw_sigma.normal_()
+        m.dynamics.A.normal_()
+    dyn = m.dynamics
+    x, e, age = torch.randn(1, 3, 22, dyn.d), m.unit_emb, torch.rand(1)
+
+    s0 = dyn.sigma.clone()
+    ablate_conditions(m, "sigma", cc)
+    s1 = dyn.sigma
+    for cls in cc:
+        assert torch.allclose(s1[cls], s1[cls[0]].expand(len(cls), -1), atol=1e-5)
+        assert torch.allclose(s1[cls[0]], s0[cls].pow(2).mean(0).sqrt(), atol=1e-4)
+
+    with torch.no_grad():
+        f0 = dyn(x, e, age)
+    ablate_conditions(m, "drift", cc)
+    with torch.no_grad():
+        f1 = dyn(x, e, age)
+    for cls in cc:
+        assert torch.allclose(f1[cls], f1[cls[0]].expand_as(f1[cls]), atol=1e-6)
+    assert not torch.allclose(f0[0], f0[1])

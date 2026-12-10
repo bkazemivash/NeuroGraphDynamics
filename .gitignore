@@ -49,8 +49,7 @@ ENV/
 # ===================================
 # Project-Specific: experiments, Data
 # ===================================
-experiments/*
-!experiments/.gitkeep
+experiments/
 
 data/*
 !data/*.md

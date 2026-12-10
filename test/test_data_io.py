@@ -56,7 +56,7 @@ def test_crop_onset_and_random(cohort_parquets):
     for i in (i_ya, i_ag):
         f, o = full[i], on[i]
         assert o[0].shape[0] == 8 and torch.equal(o[0], f[0][:8])   # onset = first windows
-        assert o[1:] == f[1:]                                      # labels, ages, ids, cohort
+        assert o[1:] == f[1:]                                   # labels, ages, ids, cohort
     c = int(full.data.iloc[i_ya]["State"])
     starts = set()
     for _ in range(30):
@@ -82,3 +82,29 @@ def test_crop_validation(cohort_parquets):
         DFCDataset(ya, max_timepoints=10, crop_len=11)
     with pytest.raises(ValueError):
         DFCDataset(ya, max_timepoints=10, crop_len=5, crop_mode="middle")
+
+
+def test_run_start_random(cohort_parquets):
+    """Stored runs have 150 windows; 20 kept → start in 0..130, length unchanged."""
+    on = DFCDataset(list(cohort_parquets), max_timepoints=20, tr_common=0.72)
+    rd = DFCDataset(list(cohort_parquets), max_timepoints=20, tr_common=0.72, run_start="random")
+    i_ya = int(np.where(on.data["Cohort"].values == 0)[0][0])
+    i_ag = int(np.where(on.data["Cohort"].values == 1)[0][0])
+    c = int(on.data.iloc[i_ya]["State"])
+    starts = set()
+    for _ in range(30):
+        x = rd[i_ya][0]
+        s0 = round(float(x[0, 0, 1]) * 1000) - c
+        assert x.shape[0] == 20 and 0 <= s0 <= 130
+        assert torch.allclose(x, torch.arange(s0, s0 + 20).float().view(-1, 1, 1).add(c)
+                              .div(1000).expand_as(x), atol=1e-6)        # contiguous windows
+        starts.add(s0)
+    assert len(starts) > 5
+    assert rd[i_ag][0].shape == on[i_ag][0].shape                        # interpolated cohort too
+    assert rd[i_ya][1:] == on[i_ya][1:]
+    g = on.grid_sequence(i_ya, start=5)
+    assert np.allclose(g[:, 0, 1], (np.arange(5, 25) + c) / 1000.0)        # explicit start
+    with pytest.raises(ValueError):
+        DFCDataset(list(cohort_parquets), run_start="middle")
+    with pytest.raises(ValueError):
+        DFCDataset(list(cohort_parquets), run_start="random")             # needs max_timepoints

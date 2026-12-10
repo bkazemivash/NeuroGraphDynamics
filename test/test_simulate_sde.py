@@ -45,3 +45,19 @@ def test_path_stats_white_noise():
 def test_offdiag_r():
     a = np.array([[1.0, 0.2, 0.4], [0.3, 1.0, 0.6], [0.1, 0.5, 1.0]])
     assert abs(offdiag_r(a, 2 * a + 1) - 1) < 1e-12
+
+
+def test_simulate_adds_observation_noise(small_model):
+    torch.manual_seed(0)
+    m = small_model(ou_backbone=True, obs_noise=True, eta_init=0.5).eval()
+    with torch.no_grad():
+        m.dynamics.raw_sigma.fill_(-30.0)
+        m.dynamics.sigma_min = 0.0
+    d = m.z_proj.out_features
+    x0, ages = torch.randn(4, K, d), torch.rand(4)
+    X = simulate(m, 2, x0, ages, 6, gen=torch.Generator().manual_seed(0))
+    assert torch.equal(X[:, 0], x0)
+    with torch.no_grad():
+        m.dynamics.raw_eta.fill_(-30.0)                                   # η → 0
+    X0 = simulate(m, 2, x0, ages, 6, gen=torch.Generator().manual_seed(0))
+    assert (X - X0)[:, 1:].std() > 0.3                                     # η = 0.5 adds noise per window
