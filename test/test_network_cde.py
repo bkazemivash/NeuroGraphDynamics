@@ -600,3 +600,28 @@ def test_staged_pipeline_end_to_end(tmp_path):
 
     r = run("-t", train_pq, script="scripts/p3_check_data.py")
     assert "REST" in r.stdout
+
+    # ground-truth simulation: shared system + known inputs, and state-specific dynamics
+    sim = tmp_path / "sim"
+    run("--intrinsic", str(ck / "S1_s0" / "best.pt"), "--like-cache", str(ck / "S0" / "cache"),
+        "--out", str(sim), "--scenario", "shared", "--m-true", "2", "--cost", "0.05",
+        "--n-sub", "2", "--device", "cpu", script="scripts/p3_simulate.py")
+    cs, cr = LatentCache(str(sim), "test"), LatentCache(str(ck / "S0" / "cache"), "test")
+    assert cs.n_runs == cr.n_runs and (cs.lengths == cr.lengths).all() and cs.encoder_ckpt == "simulated"
+    tru = np.load(sim / "test_truth.npz")
+    assert tru["u"].shape == (cs.x.shape[0], 2) and tru["add"].shape == cs.x.shape
+    np.testing.assert_allclose(cs.run(0)[0], cr.run(0)[0], atol=1e-6)    # starts at the real state
+    run(*common, "--stage", "2", "--intrinsic", str(ck / "S1_s0" / "best.pt"), "--cache", str(sim),
+        "--suffix", "sim", "--set", "STAGE2.MODEL.modulation=additive")
+    r = run("--main", str(ck / "S2_sim_s0" / "best.pt"), "--device", "cpu",
+            script="scripts/p3_simulation_recovery.py")
+    rec = json.loads((ck / "S2_sim_s0" / "recovery_test.json").read_text())
+    assert set(rec) >= {"drift_intrinsic_r2", "input_r2_centered", "control_r2_heldout"}
+    assert len(rec["input_r2_centered_by_shift"]) == 16
+    spec = tmp_path / "sim_spec"
+    run("--intrinsic", str(ck / "S1_s0" / "best.pt"), "--like-cache", str(ck / "S0" / "cache"),
+        "--out", str(spec), "--scenario", "specific", "--n-sub", "2", "--device", "cpu",
+        script="scripts/p3_simulate.py")
+    assert json.loads((spec / "truth.json").read_text())["scenario"] == "specific"
+    run(*common, "--stage", "rival", "--cache", str(spec), "--suffix", "spec")
+    assert (ck / "RV_spec_s0" / "best.pt").exists()
