@@ -15,9 +15,11 @@ Atlas selection via --atlas flag:
     --atlas cortical   Schaefer 2018 cortical parcellation only (default).
                        100 ROIs. No --atlas-img required.
 
-    --atlas merged     Pre-merged Schaefer 2018 + Melbourne Subcortical
-                       Scale I (Tian et al. 2020, Nature Neuroscience).
-                       116 ROIs (100 cortical + 16 subcortical).
+    --atlas cortico-subcortical
+                       Schaefer 2018 + Melbourne Subcortical Scale I
+                       (Tian et al. 2020, Nature Neuroscience), one combined
+                       NIfTI. 116 ROIs (100 cortical + 16 subcortical).
+                       'merged' is accepted as the former name.
                        Requires --atlas-img pointing to the combined NIfTI.
                        Use the MNI152NLin6Asym 2mm file to match HCP BOLD
                        space exactly — no resampling needed.
@@ -35,9 +37,9 @@ Usage:
     # Cortical only (default, backward compatible):
     python dfc_pipeline.py --root <dir> --subject <id> -o <dir>
 
-    # Cortical + subcortical (116 ROIs):
+    # Cortico-subcortical (116 ROIs):
     python dfc_pipeline.py --root <dir> --subject <id> -o <dir> \\
-        --atlas merged \\
+        --atlas cortico-subcortical \\
         --atlas-img Schaefer2018_100Parcels_7Networks_order_\\
                     Tian_Subcortex_S1_MNI152NLin6Asym_2mm.nii.gz
 
@@ -47,7 +49,7 @@ Author: Behnam Kazemivash
 from __future__ import annotations
 
 __version__ = "0.5.0"
-__all__     = ["AtlasConfig", "build_atlas", "build_estimator",
+__all__     = ["AtlasConfig", "atlas_mode", "build_atlas", "build_estimator",
                "extract_timeseries", "resolve_fmri_path", "validate_fc"]
 
 import argparse
@@ -71,7 +73,16 @@ from task_regression import METHODS as TASK_REG_METHODS, regress_run
 
 logger = logging.getLogger(__name__)
 
-_ATLAS_MODES = ("cortical", "merged")
+_ATLAS_MODES   = ("cortical", "cortico-subcortical")
+_ATLAS_ALIASES = {"merged": "cortico-subcortical"}      # former name
+
+
+def atlas_mode(name: str) -> str:
+    """Canonical atlas mode; accepts the former name 'merged'."""
+    mode = _ATLAS_ALIASES.get(name, name)
+    if mode not in _ATLAS_MODES:
+        raise ValueError(f"atlas mode must be one of {_ATLAS_MODES}, got '{name}'.")
+    return mode
 
 
 @dataclass
@@ -84,13 +95,13 @@ class AtlasConfig:
     as loose variables.
 
     Attributes:
-        mode               : 'cortical' | 'merged'
+        mode               : 'cortical' | 'cortico-subcortical'
         masker             : Configured NiftiLabelsMasker (not yet fitted).
         n_rois_cortical    : Schaefer cortical parcel count.
         n_rois_subcortical : Subcortical parcel count.
                              0 for cortical mode.
-                             Auto-detected from extracted shape for merged
-                             mode by extract_timeseries().
+                             Auto-detected from the extracted shape for the
+                             cortico-subcortical atlas by extract_timeseries().
 
     Properties:
         n_rois_total : Total ROI count (cortical + subcortical).
@@ -108,7 +119,7 @@ class AtlasConfig:
         if self.mode == "cortical":
             return f"AtlasConfig(mode=cortical, ROIs={self.n_rois_cortical})"
         return (
-            f"AtlasConfig(mode=merged, "
+            f"AtlasConfig(mode=cortico-subcortical, "
             f"cortical={self.n_rois_cortical}, "
             f"subcortical={self.n_rois_subcortical}, "
             f"total={self.n_rois_total})"
@@ -272,8 +283,8 @@ def build_atlas(
         Schaefer 2018 fetched via nilearn. atlas_img is ignored.
         n_rois_subcortical = 0.
 
-    merged:
-        Pre-merged Schaefer 2018 + Melbourne Subcortical Scale I NIfTI
+    cortico-subcortical ('merged' accepted as the former name):
+        Combined Schaefer 2018 + Melbourne Subcortical Scale I NIfTI
         (Tian et al. 2020, Nature Neuroscience). Single masker, single
         extraction call — no runtime concatenation.
         atlas_img must point to the combined NIfTI in HCP BOLD space
@@ -281,13 +292,13 @@ def build_atlas(
         n_rois_subcortical is auto-detected by extract_timeseries().
 
     Args:
-        mode         : 'cortical' | 'merged'.
+        mode         : 'cortical' | 'cortico-subcortical'.
         n_rois       : Schaefer cortical parcel count (100-1000).
-                       For merged mode this sets n_rois_cortical in the
+                       For the cortico-subcortical atlas this sets n_rois_cortical in the
                        returned config; n_rois_subcortical is auto-detected.
         yeo_networks : Yeo network parcellation (7 or 17).
                        Used for cortical mode only.
-        atlas_img    : Path to pre-merged NIfTI. Required for merged mode.
+        atlas_img    : Path to the combined NIfTI. Required for cortico-subcortical.
                        Ignored for cortical mode.
 
     Returns:
@@ -297,13 +308,10 @@ def build_atlas(
         ValueError       : Invalid mode or missing atlas_img.
         FileNotFoundError: atlas_img path does not exist.
     """
-    if mode not in _ATLAS_MODES:
+    mode = atlas_mode(mode)
+    if mode == "cortico-subcortical" and atlas_img is None:
         raise ValueError(
-            f"mode must be one of {_ATLAS_MODES}, got '{mode}'."
-        )
-    if mode == "merged" and atlas_img is None:
-        raise ValueError(
-            "--atlas merged requires --atlas-img <path>.\n"
+            "--atlas cortico-subcortical requires --atlas-img <path>.\n"
             "Download from: https://github.com/yetianmed/subcortex\n"
             "File: Group-Parcellation/3T/Cortex-Subcortex/MNIvolumetric/"
             "Schaefer2018_100Parcels_7Networks_order_"
@@ -329,13 +337,13 @@ def build_atlas(
             n_rois_cortical=n_rois,
         )
 
-    # merged — single pre-merged NIfTI, one masker
+    # cortico-subcortical — single combined NIfTI, one masker
     logger.info(
-        "Atlas: pre-merged Schaefer %d + Melbourne Scale I — %s.",
+        "Atlas: cortico-subcortical, Schaefer %d + Melbourne Scale I — %s.",
         n_rois, atlas_img.name,
     )
     return AtlasConfig(
-        mode="merged",
+        mode="cortico-subcortical",
         masker=_make_masker(str(atlas_img)),
         n_rois_cortical=n_rois,
         # n_rois_subcortical auto-detected by extract_timeseries()
@@ -349,7 +357,7 @@ def extract_timeseries(
     """
     Extract parcellated timeseries from a preprocessed fMRI NIfTI.
 
-    For merged mode, atlas.n_rois_subcortical is updated in-place from
+    For the cortico-subcortical atlas, atlas.n_rois_subcortical is updated in-place from
     the extracted shape once the true parcel count is known.
 
     Args:
@@ -365,7 +373,7 @@ def extract_timeseries(
     for w in caught:
         logger.warning("[nilearn] %s", str(w.message))
 
-    if atlas.mode == "merged":
+    if atlas.mode == "cortico-subcortical":
         atlas.n_rois_subcortical = ts.shape[1] - atlas.n_rois_cortical
 
     logger.info("Timeseries shape: %s  (%s)", ts.shape, atlas)
@@ -458,20 +466,20 @@ def parse_arguments() -> argparse.Namespace:
         help="Yeo network parcellation. Default: 17.",
     )
     parser.add_argument(
-        "--atlas", default="cortical", choices=list(_ATLAS_MODES),
+        "--atlas", default="cortical", type=atlas_mode, metavar="{cortical,cortico-subcortical}",
         help=(
-            "Atlas mode. "
-            "'cortical' — Schaefer 100 only (default, backward compatible). "
-            "'merged'   — pre-merged Schaefer 100 + Melbourne Scale I "
-            "(116 ROIs) via --atlas-img."
+            "Atlas. "
+            "'cortical' — Schaefer 100 only (default). "
+            "'cortico-subcortical' — Schaefer 100 + Melbourne Scale I "
+            "(116 ROIs) via --atlas-img ('merged' accepted as the former name)."
         ),
     )
     parser.add_argument(
         "--atlas-img", type=Path, default=None, dest="atlas_img",
         metavar="FILE",
         help=(
-            "Path to pre-merged atlas NIfTI (MNI152NLin6Asym 2mm). "
-            "Required when --atlas merged. Ignored for --atlas cortical."
+            "Path to the combined atlas NIfTI (MNI152NLin6Asym 2mm). "
+            "Required when --atlas cortico-subcortical. Ignored for --atlas cortical."
         ),
     )
     parser.add_argument(
@@ -552,8 +560,8 @@ def parse_arguments() -> argparse.Namespace:
             f"Window size ({args.window}) exceeds "
             f"timepoints per run ({args.time})."
         )
-    if args.atlas == "merged" and args.atlas_img is None:
-        parser.error("--atlas merged requires --atlas-img <path>.")
+    if args.atlas == "cortico-subcortical" and args.atlas_img is None:
+        parser.error("--atlas cortico-subcortical requires --atlas-img <path>.")
 
     args.output.mkdir(parents=True, exist_ok=True)
     return args
