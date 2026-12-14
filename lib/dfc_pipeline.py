@@ -66,16 +66,13 @@ from nilearn import datasets
 from nilearn.maskers import NiftiLabelsMasker
 from fc_engine import FunctionalConnectivity
 from hcp_registry import get_dataset_cfg, REGISTRY
+from task_regression import METHODS as TASK_REG_METHODS, regress_run
 
 
 logger = logging.getLogger(__name__)
 
 _ATLAS_MODES = ("cortical", "merged")
 
-
-# ---------------------------------------------------------------------------
-# Atlas configuration
-# ---------------------------------------------------------------------------
 
 @dataclass
 class AtlasConfig:
@@ -118,10 +115,6 @@ class AtlasConfig:
         )
 
 
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
 def _make_masker(labels_img) -> NiftiLabelsMasker:
     """
     Build a NiftiLabelsMasker with project-standard settings.
@@ -148,10 +141,6 @@ def _make_masker(labels_img) -> NiftiLabelsMasker:
         verbose=0,
     )
 
-
-# ---------------------------------------------------------------------------
-# Public API
-# ---------------------------------------------------------------------------
 
 def resolve_fmri_path(
     root: Path,
@@ -490,6 +479,35 @@ def parse_arguments() -> argparse.Namespace:
         help="Also save the temporal gradient of FC matrices.",
     )
     parser.add_argument(
+        "--task-regression", default="none", choices=TASK_REG_METHODS,
+        dest="task_regression",
+        help=(
+            "Regress task-evoked responses from the ROI time series before "
+            "FC: 'fir' (finite impulse response, no HRF assumption) or "
+            "'canonical' (SPM HRF + derivative). Default: none. Outputs get "
+            "the suffix _taskreg-<method>; resting state is left unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--ev-dir", default=None, dest="ev_dir", metavar="DIR",
+        help=(
+            "EV directory (FSL 3-column files). May contain {subject} and "
+            "{condition}. Default: <fMRI dir>/EVs (HCP-YA layout)."
+        ),
+    )
+    parser.add_argument(
+        "--ev-files", nargs="+", default=None, dest="ev_files", metavar="FILE",
+        help="EV file names to use. Default: block-level EVs from hcp_registry.",
+    )
+    parser.add_argument(
+        "--fir-seconds", type=float, default=20.0, dest="fir_seconds",
+        help="FIR window length in seconds (lags 0..ceil(s/TR)). Default: 20.",
+    )
+    parser.add_argument(
+        "--tr", type=float, default=None,
+        help="Repetition time in seconds. Default: from hcp_registry.",
+    )
+    parser.add_argument(
         "--overwrite", action="store_true",
         help="Overwrite existing outputs. Default: skip existing.",
     )
@@ -549,6 +567,7 @@ def _process_runs(
     cond_label: str,
     save_gradient: bool,
     overwrite: bool,
+    stem_suffix: str = "",
 ) -> tuple[int, int, list[dict]]:
     """
     Compute and save FC matrices for all runs of a single condition.
@@ -561,6 +580,7 @@ def _process_runs(
         cond_label    : Condition label (used in output filenames).
         save_gradient : Whether to save the temporal gradient alongside FC.
         overwrite     : If False, skip runs whose output files already exist.
+        stem_suffix   : Appended to output file stems (e.g. "_taskreg-fir").
 
     Returns:
         (saved, skipped, run_warnings)
@@ -571,7 +591,7 @@ def _process_runs(
     for i, run_data in enumerate(runs, start=1):
         stem      = (
             f"{subject}_{cond_label}_run{i}"
-            f"_{estimator.metric_name}_{estimator.mode}"
+            f"_{estimator.metric_name}_{estimator.mode}{stem_suffix}"
         )
         path_fc   = output_dir / f"{stem}.npy"
         path_grad = output_dir / f"{stem}_grad.npy"
@@ -615,6 +635,38 @@ def _process_runs(
     return saved, skipped, run_warnings
 
 
+def _resolve_task_regression(args, cfg, cond_label: str, fmri_path: Path):
+    """
+    Settings for optional task regression of one condition, or None if off.
+    Resting state (no task events) is passed through unchanged.
+    """
+    if args.task_regression == "none":
+        return None
+    plan = {"method": args.task_regression, "applied": False}
+    if cond_label == "rest":
+        plan["reason"] = "resting state: no task events"
+        return plan
+
+    ev_files = args.ev_files or list(cfg.task_evs.get(cond_label, ()))
+    if not ev_files:
+        raise ValueError(
+            f"No default EVs for '{cond_label}' in {cfg.name}: "
+            "pass --ev-files (and --ev-dir)."
+        )
+    if args.ev_dir:
+        ev_dir = Path(args.ev_dir.format(subject=args.subject,
+                                         condition=args.condition))
+    else:
+        ev_dir = fmri_path.parent / "EVs"
+    missing = [f for f in ev_files if not (ev_dir / f).is_file()]
+    if missing:
+        raise FileNotFoundError(f"EV files not found in {ev_dir}: {missing}")
+
+    plan.update(applied=True, ev_dir=ev_dir, ev_files=ev_files,
+                tr=args.tr or cfg.tr, fir_seconds=args.fir_seconds)
+    return plan
+
+
 def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
@@ -639,6 +691,13 @@ def main() -> None:
         args.root, args.subject, args.condition, args.dataset
     )
     cond_label = cfg.labels.get(args.condition, args.condition)
+    task_reg   = _resolve_task_regression(args, cfg, cond_label, fmri_path)
+    stem_sfx   = f"_taskreg-{args.task_regression}" if task_reg else ""
+    if task_reg:
+        logger.info("Task reg. : %s%s", task_reg["method"],
+                    "" if task_reg["applied"] else f" (skipped: {task_reg['reason']})")
+        if task_reg["applied"]:
+            logger.info("EVs       : %s in %s", task_reg["ev_files"], task_reg["ev_dir"])
 
     # Dry-run: validate inputs and print plan, then exit
     if args.dry_run:
@@ -678,17 +737,35 @@ def main() -> None:
     logger.info("Processing %d run(s) x %d TRs.", n_runs, args.time)
     runs = np.array_split(timeseries[: n_runs * args.time], n_runs, axis=0)
 
+    # Optional task regression (EV times are relative to the start of a
+    # single task run, so exactly one run per file is required)
+    task_reg_info = None
+    if task_reg and task_reg["applied"]:
+        if n_runs != 1:
+            raise ValueError(
+                f"Task regression expects one run per file, found {n_runs}."
+            )
+        runs[0], task_reg_info = regress_run(
+            runs[0], task_reg["ev_dir"], task_reg["ev_files"],
+            tr=task_reg["tr"], method=task_reg["method"],
+            fir_seconds=task_reg["fir_seconds"],
+        )
+        task_reg_info["applied"] = True
+    elif task_reg:
+        task_reg_info = {k: v for k, v in task_reg.items()}
+
     # Compute and save FC matrices
     saved, skipped, run_warnings = _process_runs(
         runs, estimator, args.output,
         args.subject, cond_label,
         save_gradient=args.gradient,
         overwrite=args.overwrite,
+        stem_suffix=stem_sfx,
     )
 
     # Summary report
     elapsed     = time.perf_counter() - t_start
-    report_path = args.output / f"{args.subject}_{cond_label}_dfc_summary.json"
+    report_path = args.output / f"{args.subject}_{cond_label}{stem_sfx}_dfc_summary.json"
     report_path.write_text(json.dumps({
         "version":            __version__,
         "dataset":            args.dataset,
@@ -703,6 +780,7 @@ def main() -> None:
         "n_rois_total":       atlas.n_rois_total,
         "atlas_img":          str(args.atlas_img) if args.atlas_img else None,
         "n_runs":             n_runs,
+        "task_regression":    task_reg_info,
         "runs_saved":         saved,
         "runs_skipped":       skipped,
         "warnings":           run_warnings,
