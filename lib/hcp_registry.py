@@ -7,9 +7,8 @@ Main source of truth for all HCP dataset constants: conditions,
 labels, run lengths, NIfTI patterns, and class definitions.
 
 Supports:
-    ya     — HCP Young Adults   (22 - 35,  8 task classes)
-    aging  — HCP Aging          (36 - 100, 4 task classes)
-    merged — HCP REST           (22 - 100, age prediction)
+    ya     — HCP Young Adults   (22 - 37, 8 task classes)
+    aging  — HCP Aging          (36 - 90, 4 task classes)
 
 Usage:
     from lib.hcp_registry import get_dataset_cfg, REGISTRY
@@ -19,7 +18,7 @@ Author: Behnam Kazemivash
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, Tuple
 
 
@@ -31,13 +30,17 @@ class HCPDatasetConfig:
     Attributes:
         name:           Human-readable dataset name.
         conditions:     Tuple of valid HCP condition strings.
-        labels:         Condition string → short task label.
-        run_lengths:    Task label → expected timepoints per run.
+        labels:         Condition string -> short task label.
+        run_lengths:    Task label -> expected timepoints per run.
         nifti_pattern:  Glob pattern for preprocessed NIfTI files.
         default_time:   Fallback timepoints (used for resting-state).
         class_names:    Integer class index → uppercase task name.
         subject_hint:   Help text describing expected subject ID format.
         default_condition: Default condition string when none is specified.
+        tr:             Repetition time in seconds (one dFC window step at stride 1).
+        task_evs:       Task label -> default EV files for optional task
+                        regression (lib/task_regression.py); block-level
+                        EVs, FSL 3-column format. Empty = none defined.
     """
     name:              str
     conditions:        Tuple[str, ...]
@@ -48,6 +51,8 @@ class HCPDatasetConfig:
     class_names:       Dict[int, str]
     subject_hint:      str
     default_condition: str
+    tr:                float
+    task_evs:          Dict[str, Tuple[str, ...]] = field(default_factory=dict)
 
 
 REGISTRY: Dict[str, HCPDatasetConfig] = {
@@ -97,6 +102,19 @@ REGISTRY: Dict[str, HCPDatasetConfig] = {
         },
         subject_hint      = "HCP-YA subject ID (e.g. '123456')",
         default_condition = "rfMRI_REST",
+        tr                = 0.72,
+        # Block-level EVs of the HCP-YA task GLMs (MNINonLinear/Results/
+        # tfMRI_*/EVs/).
+        task_evs          = {
+            "emotion":    ("fear.txt", "neut.txt"),
+            "gambling":   ("win.txt", "loss.txt"),
+            "language":   ("story.txt", "math.txt"),
+            "motor":      ("cue.txt", "lf.txt", "lh.txt", "rf.txt", "rh.txt", "t.txt"),
+            "relational": ("relation.txt", "match.txt"),
+            "social":     ("mental.txt", "rnd.txt"),
+            "wm":         ("0bk_body.txt", "0bk_faces.txt", "0bk_places.txt", "0bk_tools.txt",
+                           "2bk_body.txt", "2bk_faces.txt", "2bk_places.txt", "2bk_tools.txt"),
+        },
     ),
 
     # --- HCP Aging -----------------------------------------------------------
@@ -131,34 +149,9 @@ REGISTRY: Dict[str, HCPDatasetConfig] = {
         },
         subject_hint      = "HCP-Aging subject ID (e.g. 'HCA######')",
         default_condition = "rfMRI_REST",
-    ),
-
-    # --- HCP Merged (YA + Aging REST) ----------------------------------------
-    "merged": HCPDatasetConfig(
-        name = "HCP-Merged",
-        conditions = (
-            "rfMRI_REST",
-            "rfMRI_REST1_LR",  "rfMRI_REST1_RL",
-            "rfMRI_REST2_LR",  "rfMRI_REST2_RL",
-            "rfMRI_REST1_AP",  "rfMRI_REST1_PA",
-            "rfMRI_REST2_AP",  "rfMRI_REST2_PA",
-        ),
-        labels = {
-            "rfMRI_REST":      "rest",
-            "rfMRI_REST1_LR":  "rest",  "rfMRI_REST1_RL":  "rest",
-            "rfMRI_REST2_LR":  "rest",  "rfMRI_REST2_RL":  "rest",
-            "rfMRI_REST1_AP":  "rest",  "rfMRI_REST1_PA":  "rest",
-            "rfMRI_REST2_AP":  "rest",  "rfMRI_REST2_PA":  "rest",
-        },
-        run_lengths = {
-            "rest_ya":    1200,   # HCP-YA REST
-            "rest_aging":  478,   # HCP-Aging REST
-        },
-        nifti_pattern     = "*_clean_rclean_tclean.nii.gz",
-        default_time      = 478,
-        class_names       = {0: "REST"},
-        subject_hint      = "HCP-YA ('123456') or HCP-Aging ('HCA######')",
-        default_condition = "rfMRI_REST",
+        tr                = 0.80,
+        # No EV files in the preprocessed HCP-Aging release.
+        task_evs          = {},
     ),
 }
 
@@ -168,7 +161,7 @@ def get_dataset_cfg(dataset: str) -> HCPDatasetConfig:
     Return the immutable config for the requested dataset key.
 
     Args:
-        dataset: 'ya' | 'aging' | 'merged'
+        dataset: 'ya' | 'aging'
 
     Returns:
         HCPDatasetConfig
