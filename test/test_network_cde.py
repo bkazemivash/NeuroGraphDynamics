@@ -1,4 +1,4 @@
-"""Paper 3: data access, model module (all stages), staged trainer and diagnostics."""
+"""Project 3: data access, model module (all stages), staged trainer and diagnostics."""
 import json
 import os
 import subprocess
@@ -74,7 +74,7 @@ def test_autoencoder_shapes_and_loss():
 
 
 def test_state_dict_keys_load_into_rival():
-    """Stage 0 encoder weights load into the Paper 2 model (condition-specific rival)."""
+    """Stage 0 encoder weights load into the Project 2 model (condition-specific rival)."""
     from backbone.model_network_cde import ConnectivityAutoencoder
     from backbone.model_network_sde import NetworkDynamicsClassifier
     kw = dict(gnn_hidden_dim=8, gnn_layers=2, gnn_heads=2, gnn_out_dim=8, latent_dim=3)
@@ -142,8 +142,6 @@ def test_control_is_held_at_the_start_of_each_lag():
     assert torch.equal(seen[0], torch.arange(38))              # lag 2: every window
     assert all(torch.equal(s, torch.arange(0, 30, 10)) for s in seen[1:])   # lag 10: fixed t0
     assert len(seen) == 1 + 4                                  # ⌈10/3⌉ = 4 substeps
-
-
 
 
 def tiny_model(**kw):
@@ -239,7 +237,7 @@ def test_forecast_baselines_are_causal(kind):
 
 
 def test_drive_and_recoupling_split_is_exact():
-    """f_both − f_int = additive input + coupling change, so the costs add up with a cross term."""
+    """f_both - f_int = additive input + coupling change, so the costs add up with a cross term."""
     m = tiny_model(modulation="both").eval()
     with torch.no_grad():
         m.modulation.b.normal_(); m.modulation.Lam.normal_(); m.intrinsic.A.normal_()
