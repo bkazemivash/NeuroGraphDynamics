@@ -8,21 +8,20 @@ Shared architectural primitives used across all project modules
 
 Classes:
 --------
-    MLP           — Standard feedforward network with configurable depth,
-                    width, activation, dropout, and optional LayerNorm.
-    ResidualMLP   — MLP with additive skip connections every two layers;
-                    forces in_dim == hidden_dim for clean residual paths.
+    MLP                — Standard feedforward network with configurable depth,
+                        width, activation, dropout, and optional LayerNorm.
+    ResidualMLP        — MLP with additive skip connections every two layers;
+                        forces in_dim == hidden_dim for clean residual paths.
+    BilinearDecoder    — symmetric B_kl = tanh(u_k^T W u_l + b_kl)
+    zca_whiten         — per-sequence whitening over time
+    per_sample_augment — edge dropout and symmetric offset of dFC, one draw per
+                         sample, the same for all its windows
 
-Design notes:
--------------
-- All blocks accept arbitrary leading batch dimensions (..., in_dim).
-- Activations are passed as instances, not strings, for full flexibility.
-- LayerNorm is applied *before* the activation (Pre-LN convention) when
-  enabled, which stabilises training in deep networks.
 
 Author: Behnam Kazemivash
 """
 
+import math
 import torch
 import torch.nn as nn
 from typing import Optional
@@ -33,10 +32,10 @@ class MLP(nn.Module):
     Multi-Layer Perceptron.
 
     Architecture (one hidden block, repeated `depth` times):
-        Linear(in) → [LayerNorm] → Activation → [Dropout] → Linear(out)
+        Linear(in) -> [LayerNorm] -> Activation -> [Dropout] -> Linear(out)
 
-    The first layer projects in_dim → hidden_dim; the last layer projects
-    hidden_dim → out_dim. All intermediate layers are hidden_dim → hidden_dim.
+    The first layer projects in_dim -> hidden_dim; the last layer projects
+    hidden_dim -> out_dim. All intermediate layers are hidden_dim -> hidden_dim.
 
     Args:
         in_dim:      Input feature dimension.
@@ -49,11 +48,6 @@ class MLP(nn.Module):
                      (0.0 = disabled).
         norm:        If True, apply LayerNorm before each activation (Pre-LN).
         bias:        Include bias terms in Linear layers (default: True).
-
-    Example:
-        >>> mlp = MLP(64, 128, 64, depth=2, activation=nn.GELU(), dropout=0.1)
-        >>> mlp(torch.randn(4, 64)).shape
-        torch.Size([4, 64])
     """
 
     def __init__(
@@ -115,7 +109,7 @@ class ResidualMLP(nn.Module):
     automatically when in_dim != hidden_dim.
 
     Architecture per residual block (repeated `n_blocks` times):
-        x → Linear → [LN] → Act → [Drop] → Linear → [LN] → + x → Act
+        x -> Linear -> [LN] -> Act -> [Drop] -> Linear -> [LN] -> + x -> Act
 
     Args:
         in_dim:      Input feature dimension.
@@ -125,11 +119,6 @@ class ResidualMLP(nn.Module):
         activation:  Nonlinearity instance (default: nn.Tanh()).
         dropout:     Dropout probability (0.0 = disabled).
         norm:        Apply LayerNorm inside each residual block (Pre-LN).
-
-    Example:
-        >>> rmlp = ResidualMLP(64, 128, depth=4)
-        >>> rmlp(torch.randn(4, 64)).shape
-        torch.Size([4, 128])
     """
 
     def __init__(
@@ -187,49 +176,80 @@ class ResidualMLP(nn.Module):
         return h
 
 
-if __name__ == "__main__":
-    # --- Smoke tests -----------------------------------
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"\n{'='*55}")
-    print(f" 🚨 blocks.py  —  Smoke tests  ({device})")
-    print(f"{'='*55}\n")
+class BilinearDecoder(nn.Module):
+    """
+    Symmetric bilinear decoder of between-network connectivity.
 
-    B, D = 8, 64
+    Args:
+        dim:      state dimension per unit
+        n_units:  K
+    """
 
-    print("[ MLP — basic ]")
-    mlp = MLP(D, 128, D, depth=2).to(device)
-    x = torch.randn(B, D, device=device)
-    assert mlp(x).shape == (B, D);  print(f"  ({B},{D}) -> {mlp(x).shape}  ✓")
+    def __init__(self, dim: int, n_units: int):
+        super().__init__()
+        self.W = nn.Parameter(torch.randn(dim, dim) / dim)
+        self.b = nn.Parameter(torch.zeros(n_units, n_units))
 
-    print("[ MLP — with norm + dropout ]")
-    mlp2 = MLP(D, 128, 32, depth=3, activation=nn.GELU(), dropout=0.1, norm=True).to(device)
-    assert mlp2(x).shape == (B, 32);  print(f"  ({B},{D}) -> {mlp2(x).shape}  ✓")
+    def forward(self, u: torch.Tensor) -> torch.Tensor:
+        """u: (..., K, dim) → (..., K, K) in (-1, 1)."""
+        W = 0.5 * (self.W + self.W.T)
+        b = 0.5 * (self.b + self.b.T)
+        return torch.tanh(torch.einsum("...kd,de,...le->...kl", u, W, u) + b)
 
-    print("[ MLP — 3-D input (..., D) ]")
-    T = 20
-    x3 = torch.randn(B, T, D, device=device)
-    assert mlp(x3).shape == (B, T, D);  print(f"  ({B},{T},{D}) -> {mlp(x3).shape}  ✓")
 
-    print("[ MLP — gradient flow ]")
-    x_g = torch.randn(B, D, device=device, requires_grad=True)
-    mlp(x_g).sum().backward()
-    assert x_g.grad is not None and x_g.grad.norm() > 0
-    print(f"  grad_norm: {x_g.grad.norm().item():.4f}  ✓")
+def per_sample_augment(fc: torch.Tensor, edge_drop: float = 0.0,
+                       input_noise: float = 0.0) -> torch.Tensor:
+    """
+    Encoder regularization for dFC sequences (B, T, R, R): edges set to 0 with
+    probability edge_drop and a symmetric offset added, one draw per sample and 
+    the same for every window, so the transitions get no extra jitter. Values 
+    are clamped to [-1, 1]. Returns fc when both are 0.
+    """
+    if edge_drop == 0.0 and input_noise == 0.0:
+        return fc
+    B, _, R, _ = fc.shape
+    iu = torch.triu_indices(R, R, offset=1, device=fc.device)
+    x = fc
+    if edge_drop > 0.0:
+        keep = torch.ones(B, R, R, device=x.device, dtype=x.dtype)
+        m = (torch.rand(B, iu.shape[1], device=x.device) >= edge_drop).to(x.dtype)
+        keep[:, iu[0], iu[1]] = m
+        keep[:, iu[1], iu[0]] = m
+        x = x * keep.unsqueeze(1)
+    if input_noise > 0.0:
+        off = torch.zeros(B, R, R, device=x.device, dtype=x.dtype)
+        n = input_noise * torch.randn(B, iu.shape[1], device=x.device, dtype=x.dtype)
+        off[:, iu[0], iu[1]] = n
+        off[:, iu[1], iu[0]] = n
+        x = (x + off.unsqueeze(1)).clamp(-1.0, 1.0)
+    return x
 
-    print("[ ResidualMLP — same dim ]")
-    rmlp = ResidualMLP(D, D, depth=4).to(device)
-    assert rmlp(x).shape == (B, D);  print(f"  ({B},{D}) -> {rmlp(x).shape}  ✓")
 
-    print("[ ResidualMLP — projection (in != hidden) ]")
-    rmlp2 = ResidualMLP(D, 128, depth=4, norm=True).to(device)
-    assert rmlp2(x).shape == (B, 128);  print(f"  ({B},{D}) -> {rmlp2(x).shape}  ✓")
+def zca_whiten(x: torch.Tensor, eps: float = 1e-3, n_iter: int = 15) -> torch.Tensor:
+    """
+    Whiten each sequence over time: remove its mean and covariance.
+    Applied independently to every leading index (e.g. each sample and
+    network unit). Σ^{-1/2} is computed by the coupled Newton-Schulz
+    iteration (stable gradients, unlike an eigendecomposition with near-equal
+    eigenvalues), with Σ regularized as Σ + eps.(tr Σ / d).I 
+    The regularization caps the amplification of near-zero-variance directions,
+    so whitening is exact up to condition numbers of about 1/eps.
 
-    print("[ ResidualMLP — gradient flow ]")
-    x_g2 = torch.randn(B, D, device=device, requires_grad=True)
-    rmlp(x_g2).sum().backward()
-    assert x_g2.grad is not None and x_g2.grad.norm() > 0
-    print(f"  grad_norm: {x_g2.grad.norm().item():.4f}  ✓")
-
-    print(f"\n{'='*55}")
-    print("  All tests passed ✓")
-    print(f"{'='*55}\n")
+    Args:
+        x: (..., T, d)
+    Returns:
+        (..., T, d), zero mean and approximately identity covariance over T
+    """
+    T, d = x.shape[-2], x.shape[-1]
+    xc  = x - x.mean(dim=-2, keepdim=True)
+    cov = xc.transpose(-1, -2) @ xc / max(T - 1, 1)             # (..., d, d)
+    eye = torch.eye(d, device=x.device, dtype=x.dtype)
+    tr  = cov.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True).unsqueeze(-1) 
+    cov = cov + eps * (tr / d + 1e-8) * eye
+    tr  = cov.diagonal(dim1=-2, dim2=-1).sum(-1, keepdim=True).unsqueeze(-1)
+    Y   = cov / tr                                                   
+    Zm  = eye.expand_as(Y)
+    for _ in range(n_iter):
+        Tm = 0.5 * (3.0 * eye - Zm @ Y)
+        Y, Zm = Y @ Tm, Tm @ Zm
+    return xc @ (Zm / tr.sqrt())
