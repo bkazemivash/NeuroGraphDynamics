@@ -232,8 +232,8 @@ class SystemInfoFormatter:
 
         rows = [
             sep,
-            "👤 Author: Behnam Kazemivash",
-            "📦 System Information",
+            "Author: Behnam Kazemivash",
+            "System Information",
             sep,
             row("Timestamp",  metrics.timestamp),
             row("Hostname",   metrics.hostname),
