@@ -427,6 +427,10 @@ def test_staged_pipeline_end_to_end(tmp_path):
         "  DATA: {seg_len: 20, balance_conditions: True, val_segments: 2}\n"
         "  TRAIN: {epochs: 1, steps_per_epoch: 2, batch_size: 4, base_lr: 1.0e-3,"
         " weight_decay: 0.0, beta: 1.0, beta_warmup: 1, lambda_cls: 0.1, patience: 5, seed: 0}\n"
+        "JOINT:\n  tag: S3\n"
+        "  DATA: {seg_len: 20, balance_conditions: True, val_segments: 2}\n"
+        "  TRAIN: {epochs: 2, steps_per_epoch: 2, batch_size: 4, base_lr: 1.0e-3, intrinsic_lr_scale: 0.3,"
+        " weight_decay: 0.0, beta: 1.0, beta_warmup: 1, lambda_cls: 0.1, patience: 5, seed: 0}\n"
         "RIVAL:\n  tag: RV\n"
         "  DATA: {seg_len: 20, balance_conditions: True, val_segments: 2}\n"
         "  MODEL: {emb_dim: 4, cond_dim: 4, hidden_dim: 16, msg_dim: 4, theta_init: 0.08,"
@@ -611,13 +615,41 @@ def test_staged_pipeline_end_to_end(tmp_path):
     tru = np.load(sim / "test_truth.npz")
     assert tru["u"].shape == (cs.x.shape[0], 2) and tru["add"].shape == cs.x.shape
     np.testing.assert_allclose(cs.run(0)[0], cr.run(0)[0], atol=1e-6)    # starts at the real state
+    info = json.loads((sim / "truth.json").read_text())
+    for split, cost in info["input_cost"].items():                   # input strength as set
+        assert 0.5 * 0.05 < cost < 2.0 * 0.05, (split, cost)
     run(*common, "--stage", "2", "--intrinsic", str(ck / "S1_s0" / "best.pt"), "--cache", str(sim),
         "--suffix", "sim", "--set", "STAGE2.MODEL.modulation=additive")
     r = run("--main", str(ck / "S2_sim_s0" / "best.pt"), "--device", "cpu",
             script="scripts/p3_simulation_recovery.py")
     rec = json.loads((ck / "S2_sim_s0" / "recovery_test.json").read_text())
-    assert set(rec) >= {"drift_intrinsic_r2", "input_r2_centered", "control_r2_heldout"}
+    assert set(rec) >= {"drift_intrinsic_r2", "drift_nonlinear_r2", "cost_inferred", "cost_true",
+                        "input_r2_centered", "control_r2_heldout"}
+    assert 0.5 * 0.05 < rec["cost_true"] < 2.0 * 0.05 and rec["cost_inferred"] >= 0
+    assert {"op_intrinsic_r2", "op_nonlinear_r2", "op_input_r2", "op_E_reliability",
+            "op_input_var_share_x", "op_maps_r_mean", "gen_maps_r_mean", "op_maps_specificity",
+            "op_dev_maps_r_mean"} <= set(rec) \
+        and 0 <= rec["op_input_var_share_x"] and -1 <= rec["op_maps_r_mean"] <= 1
+    # Stage 3: intrinsic system refitted jointly; the checkpoint carries the new intrinsic weights
+    run(*common, "--stage", "joint", "--from", str(ck / "S2_sim_s0" / "best.pt"))
+    j_path = ck / "S3_S2_sim_s0" / "best.pt"
+    mj, cj = NetworkCDEModel.from_checkpoint(str(j_path))
+    m2, _ = NetworkCDEModel.from_checkpoint(str(ck / "S2_sim_s0" / "best.pt"))
+    assert cj["joint_from"].endswith("S2_sim_s0/best.pt") and cj["cache_dir"] == str(sim)
+    assert any(not torch.equal(a, b) for a, b in zip(mj.intrinsic.parameters(), m2.intrinsic.parameters()))
+    sd = torch.load(str(j_path), map_location="cpu", weights_only=False)["state_dict"]
+    assert all(torch.equal(sd[f"intrinsic.{k}"], v) for k, v in mj.intrinsic.state_dict().items())
+    run("--main", str(j_path), "--device", "cpu", script="scripts/p3_simulation_recovery.py")
+    run("--main", str(j_path), "--rival", str(ck / "RV_s0" / "best.pt"), "--cache", str(sim),
+        "--out", str(tmp_path / "ev_joint"), "--n-boot", "20", "--device", "cpu",
+        script="scripts/evaluate_staged.py")
     assert len(rec["input_r2_centered_by_shift"]) == 16
+    zm = tmp_path / "sim_zm"
+    run("--intrinsic", str(ck / "S1_s0" / "best.pt"), "--like-cache", str(ck / "S0" / "cache"),
+        "--out", str(zm), "--scenario", "shared", "--m-true", "2", "--cost", "0.05", "--zero-mean",
+        "--n-sub", "2", "--device", "cpu", script="scripts/p3_simulate.py")
+    cz, tz = LatentCache(str(zm), "test"), np.load(zm / "test_truth.npz")["u"]
+    assert max(np.abs(tz[cz.offsets[i]:cz.offsets[i + 1]].mean(0)).max() for i in range(cz.n_runs)) < 1e-5
     spec = tmp_path / "sim_spec"
     run("--intrinsic", str(ck / "S1_s0" / "best.pt"), "--like-cache", str(ck / "S0" / "cache"),
         "--out", str(spec), "--scenario", "specific", "--n-sub", "2", "--device", "cpu",
