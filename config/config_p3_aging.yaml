@@ -1,0 +1,185 @@
+# -----------------------------------------------------------------------------
+# Neural controlled differential equations for cognitive state modulation
+# 
+# Network SDE shared by all states, with an input inferred by a neural CDE
+# One file for every stage; each script reads its own section.
+# HCP-Aging replication (copy of config_p3_ya.yaml; only tags and lags differ)
+# -----------------------------------------------------------------------------
+
+COMMON:
+  root_dir: null               # prefix for File_Path in the parquets
+
+# --- Stage 0: encoder + decoder of B(t) (no labels, no dynamics) -------------
+STAGE0:
+  tag: P3_S0_AG
+  DATA:
+    val_frac:            0.2   # subject-level, seed 42
+    n_windows:           8     # random windows per run per item
+    n_windows_val:       16    # evenly spaced windows per run
+    balance_conditions:  True  # equal sampling of conditions
+  MODEL:                       # names and sizes as P2
+    n_rois:             116
+    gnn_hidden_dim:     64
+    gnn_layers:         3
+    gnn_heads:          4
+    gnn_dropout:        0.2
+    gnn_edge_threshold: null   # all edges
+    gnn_chunk_size:     384
+    gnn_out_dim:        64
+    latent_dim:         8
+    input_noise:        0.05
+    edge_drop:          0.1
+  TRAIN:
+    epochs:        100
+    seed:          0
+    batch_size:    32          # runs per batch: 32 x 8 = 256 windows per step
+    workers:       8
+    base_lr:       5.0e-4
+    weight_decay:  1.0e-3
+    patience:      15          # on val L_rec
+    # AMP is not supported: GATv2 gives NaN under float16
+
+# --- Stage 1: shared network SDE ---
+STAGE1:
+  tag: P3_S1_AG
+  DATA:
+    rest_class:  REST
+    seg_len:     200           # windows per training segment
+  MODEL:                       # K and d come from the cache
+    emb_dim:     16
+    hidden_dim:  128
+    msg_dim:     32
+    theta_init:  0.08          # 1/s (~ 13 s relaxation)
+    sigma_init:  0.3
+    sigma_min:   0.001
+    dropout:     0.1
+  DYN:
+    lags:        [3, 9, 27]
+    max_substep: 3
+  TRAIN:
+    epochs:          200
+    steps_per_epoch: 200
+    batch_size:      32        # segments per step
+    base_lr:         1.0e-3
+    weight_decay:    1.0e-3
+    lambda_stat:     0.1
+    patience:        20        # on val log-likelihood
+    val_chunk:       4         # runs per validation call (memory)
+    seed:            0
+
+# --- Stage 2: main model (frozen intrinsic + CDE control + modulation) --------
+STAGE2:
+  tag: P3_S2_AG
+  intrinsic_seed: 0            # which Stage 1 seed is the intrinsic system
+                               # main model: --intrinsic <P3_S1_AG_baseALL_s0>
+  DATA:
+    seg_len:            100    # fixed segment length for every condition
+    balance_conditions: True
+    val_segments:       4      # evenly spaced segments per val run
+  MODEL:
+    m:              8          # control dimension (sweep 2, 4, 8, 16)
+    modulation:     additive   # additive (main) | coupling | both | film | gain | gain_add
+    encoder:        cde        # cde (main) | gru | pointwise | label (oracle diagnostic only)
+    encoder_hidden: 64
+    path_dim:       32
+    width:          128
+    cls_hidden:     64
+    dynamic_input:  False      # True: the input evolves during each lag, du/ds = h(u)
+    kl_mode:        start      # start | path (cost along the predicted path)
+  TRAIN:
+    epochs:          150
+    steps_per_epoch: 200
+    batch_size:      32
+    base_lr:         1.0e-3
+    weight_decay:    1.0e-4
+    beta:            1.0       # control cost weight (nats, same unit as the likelihood)
+    beta_warmup:     10        # epochs of linear warm-up from 0
+    lambda_cls:      0.1       # classifier on u
+    patience:        20        # on val objective, after warm-up
+    seed:            0
+
+# --- Rival: condition-specific SDEs, uncentered, same states ---
+JOINT:
+  tag: P3_S3_AG
+  DATA:
+    seg_len:            100
+    balance_conditions: True
+    val_segments:       4
+  TRAIN:
+    epochs:             100
+    steps_per_epoch:    200
+    batch_size:         32
+    base_lr:            3.0e-4
+    intrinsic_lr_scale: 0.3    # intrinsic system at 0.3 × base_lr
+    weight_decay:       1.0e-4
+    beta:               1.0
+    beta_warmup:        1      # starts from a trained model: no warm-up
+    lambda_cls:         0.1
+    patience:           20
+    seed:               0
+
+RIVAL:
+  tag: P3_RIVAL_AG
+  DATA:
+    seg_len:            100
+    balance_conditions: True
+    val_segments:       4
+  MODEL:                       # drift sizes as STAGE1 (matched capacity)
+    emb_dim:     16
+    cond_dim:    16
+    hidden_dim:  128
+    msg_dim:     32
+    theta_init:  0.08
+    dropout:     0.1
+    tau_init:    10.0
+  TRAIN:                       # headline rival
+    epochs:          300
+    steps_per_epoch: 200
+    batch_size:      32
+    base_lr:         1.0e-3
+    weight_decay:    1.0e-3
+    lambda_gen:      1.0       # generative fit of the true condition
+    lambda_stat:     0.1
+    lambda_cls:      0.1       # cross-entropy weight, as STAGE2; 0 = purely generative rival
+    patience:        20        # on val −ll of the true condition
+    seed:            0
+
+# --- Forecasting baselines: black-box forecasters, no label, same states ---
+BASELINE:
+  tag: P3_BASE_AG
+  DATA:
+    seg_len:            100
+    balance_conditions: True
+    val_segments:       4
+  MODEL:
+    kind:        gru           # gru | transformer | linear
+    hidden_dim:  128
+    n_layers:    2
+    n_heads:     4             # transformer only
+  TRAIN:
+    epochs:          150
+    steps_per_epoch: 200
+    batch_size:      32
+    base_lr:         1.0e-3
+    weight_decay:    1.0e-4
+    patience:        20        # on val −ll
+    seed:            0
+
+# --- Held-out-task transfer: frozen intrinsic system and control encoder ------
+TRANSFER:
+  tag: P3_TRANSFER_AG
+  DATA:
+    seg_len:            100
+    balance_conditions: True
+    val_segments:       4
+  TRAIN:                       # refits modulation, classifier and probe only
+    epochs:          60
+    steps_per_epoch: 200
+    batch_size:      32
+    base_lr:         1.0e-3
+    weight_decay:    1.0e-4
+    beta:            1.0
+    beta_warmup:     1
+    lambda_cls:      0.1
+    patience:        15
+    seed:            0

@@ -1,0 +1,69 @@
+# -----------------------------------------------------------------------------
+# NeuroGraphDynamics — (Neural SDE)
+# -----------------------------------------------------------------------------
+
+EXPERIMENT:
+  tag:           P2_DYN_V6_ABL_ONSET
+  save_model:    True
+  use_wandb:     False
+  wandb_project: brain-dynamics-sde
+
+# --- Dataset -----------------------------------------------------------------
+DATASET:
+  root_dir:        null
+  normalize_age:   True
+  max_timepoints:  147          # windows on the common grid (YA EMOTION length)
+  tr_common:       0.72         # seconds between windows on the common grid
+  age_range:       [22.0, 90.0] # fixed joint normalization (data: 22-90)
+  crop_len:        null
+  crop_mode:       random       # unused when crop_len is null
+  run_start:       onset        # ABLATION (V6: random)
+
+# --- Model -------------------------------------------------------------------
+MODEL:
+  arch:               network_dyn
+  n_rois:             116
+  gnn_hidden_dim:     64
+  gnn_layers:         3
+  gnn_heads:          4
+  gnn_dropout:        0.2
+  gnn_edge_threshold: null      # all edges (no hard threshold)
+  gnn_chunk_size:     384
+  gnn_out_dim:        64
+  unit_emb_dim:       16
+  latent_dim:         8         # state dimension per network unit
+  cond_dim:           16        # condition embedding
+  drift_hidden_dim:   128
+  msg_dim:            32
+  window_dt:          0.72
+  lags:               [3, 10, 30]
+  max_substep:        3         # longer lags integrate the drift in substeps of ≤ 3 windows
+  condition_coupling: False     # shared coupling A
+  sigma_shared:       False     # sigma per condition and unit
+  whiten_mode:        center    # zca: transitions only | center: + variability | none: + static mean
+  whiten_eps:         0.001
+  sigma_min:          0.001
+  drift_dropout:      0.1       # regularizes the drift, where condition information sits
+  input_noise:        0.05      # encoder: symmetric offset per sample, same for all windows
+  edge_drop:          0.1       # encoder: edges zeroed per sample, same for all windows
+  ou_backbone:        True      # stable SDEs
+  theta_init:         0.08      # relaxation rate
+  obs_noise:          False     # no gain, weaker order dependence
+  eta_init:           0.05
+  tau_init:           10.0      # logit temperature init, ~ W / lag
+
+# --- Training ----------------------------------------------------------------
+TRAIN:
+  epochs:           150
+  seed:             null     # run seed for replicates
+  batch_size:       56
+  workers:          8
+  use_amp:          False    # NEVER enable — GATv2 NaN under float16
+  patience:         60
+  base_lr:          2.0e-4
+  weight_decay:     1.0e-3
+
+  lambda_gen:       0.1      # generative fit of the true condition's dynamics
+  lambda_rec:       1.0      # reconstruction of B(t) from the encoded states
+  lambda_stat:      0.1      # stationary variance vs observed path variance
+  select_metric:    L_cls    # checkpoint / early stopping on val L_cls
