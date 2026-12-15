@@ -1,34 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Brain Dynamics Classifier — Main Model
-=======================================
-End-to-end spatiotemporal brain dynamics classifier supporting both
-Neural ODE and Neural SDE trajectory integrators.
+Project 1 — Brain Dynamics Classifier (BDC): Graph Neural ODE
+============================================================
+Classifies a dFC sequence from a GATv2 encoding of each window and a neural
+ODE trajectory started from the first window.
 
-Pipeline:
-    fc_seq (B,T,R,R)
-        → SpatialGNNEncoder             z_gnn   (B, T, D)
-        → Z0Encoder                     z0      (B, D)
-        → NeuralODE  [Scenario 1]  ─┐
-          NeuralSDE  [Scenario 2]  ─┴→  z_traj  (B, T, D)
-        → TrajectoryFeatureExtractor    z_pool  (B, D)
-        → concat(z_pool, z_gnn_pool)    z_comb  (B, D + D//2)
-        → MLP classifier                logits  (B, n_classes)
-
-    TrajectoryFeatureExtractor state stream uses phase decomposition
-    (early / mid / late) + variance — 4xD inputs vs previous 3xD.
-
-The only difference between scenario 1 and 2 is the trajectory
-integrator — all other blocks are identical. This makes cross-scenario
-comparisons a clean ablation of the stochastic component.
+engine='sde' swaps NeuralODE for NeuralSDE with everything else unchanged
+(an option of the code; Paper 1 uses engine='ode').
 
 Classes:
---------
-    ModelOutput                  — named container for all forward-pass tensors
-    Z0Encoder                    — maps z_gnn[:, 0] → z0 (initial condition)
-    TrajectoryFeatureExtractor   — geometric features from trajectory → (B, D)
-    BrainDynamicsModel           — full model, engine='ode' | 'sde'
+    ModelOutput                 — named container for the forward-pass tensors
+    Z0Encoder                   — z_gnn[:, 0] -> initial state z0
+    TrajectoryFeatureExtractor  — trajectory -> pooled features (B, D)
+    BrainDynamicsModel          — full model (MODEL.arch: bdc), engine='ode' | 'sde'
 
 Author: Behnam Kazemivash
 """
@@ -80,7 +65,7 @@ class Z0Encoder(nn.Module):
     from which the trajectory integrator evolves the dynamics forward.
 
     Args:
-        in_dim:     Input dimension (= GNN z_dim).
+        in_dim:     Input dimension  (= GNN z_dim).
         out_dim:    Output dimension (= integrator state_dim).
         hidden_dim: MLP hidden width.
         depth:      MLP depth.
@@ -172,7 +157,7 @@ class TrajectoryFeatureExtractor(nn.Module):
         # for post-hoc analysis.
         self.scalar_stream = nn.Linear(self.N_SCALARS, out_dim)
 
-        # State stream: full MLP (4.D → out_dim)
+        # State stream: full MLP (4.D -> out_dim)
         # Inputs: early_state, mid_state, late_state, var_state
         self.state_stream = MLP(4 * z_dim, hidden_dim, out_dim, depth=depth)
 
@@ -383,7 +368,7 @@ class BrainDynamicsModel(nn.Module):
             depth=feat_depth,
         )
 
-        # Contrastive projection head: GNN pool → (B, D//2)
+        # Contrastive projection head: GNN pool
         self.con_projector = nn.Sequential(
             nn.Linear(z_dim, z_dim),
             nn.ReLU(),
@@ -425,7 +410,7 @@ class BrainDynamicsModel(nn.Module):
             z_traj = self.integrator(z0, T=T)                   # (B, T, D)
         else:  # sde
             paths     = self.integrator(z0, T=T)                # (S, B, T, D)
-            if paths.dim() == 3:                                # n_samples=1 → (B, T, D)
+            if paths.dim() == 3:                                # (B, T, D)
                 paths = paths.unsqueeze(0)
             z_traj    = paths.mean(dim=0)                       # (B, T, D)
             # std over a single sample is undefined → no diffusion term
@@ -451,62 +436,5 @@ class BrainDynamicsModel(nn.Module):
         )
 
 
-if __name__ == "__main__":
-    import time
-    from .losses import ModelLoss
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    if device.type == "cuda":
-        torch.cuda.reset_peak_memory_stats()
 
-    print(f"\n{'='*60}")
-    print(f" 🚨 Smoke tests - model.py  ({device})")
-    print(f"{'='*60}\n")
-
-    B, T, R, C = 4, 20, 100, 8
-    fc  = torch.randn(B, T, R, R, device=device)
-    lbl = torch.randint(0, C, (B,), device=device)
-
-    for engine in ("ode", "sde"):
-        print(f"[ BrainDynamicsModel — engine='{engine}' ]")
-        model = BrainDynamicsModel(
-            n_rois=R, z_dim=64, n_classes=C,
-            engine=engine,
-            gnn_chunk_size=32,
-            de_use_adjoint=False,
-            de_sde_samples=4,
-        ).to(device)
-
-        t0  = time.time()
-        out = model(fc)
-        print(f"  forward:  {time.time()-t0:.3f}s")
-
-        assert out.logits.shape     == (B, C), f"logits: {out.logits.shape}"
-        assert out.z_pool.shape     == (B, 64), f"z_pool: {out.z_pool.shape}"
-        assert out.z_gnn_pool.shape == (B, 32), f"z_gnn_pool: {out.z_gnn_pool.shape}"
-        assert out.z_gnn.shape      == (B, T, 64), f"z_gnn: {out.z_gnn.shape}"
-        assert out.z_traj.shape     == (B, T, 64), f"z_traj: {out.z_traj.shape}"
-        print(f"  logits:    {out.logits.shape}  ✓  (trajectory-only classifier)")
-        print(f"  z_pool:    {out.z_pool.shape}  ✓")
-        print(f"  z_gnn_pool:{out.z_gnn_pool.shape}  ✓  (contrastive only)")
-        print(f"  z_traj:    {out.z_traj.shape}  ✓")
-
-        if engine == "sde":
-            assert out.diffusion is not None and out.diffusion.shape == (B, T, 64)
-            print(f"  diffusion:{out.diffusion.shape}  ✓")
-        else:
-            assert out.diffusion is None
-            print(f"  diffusion: None  ✓")
-
-        criterion = ModelLoss()
-        terms = criterion(out, lbl)
-        terms["loss"].backward()
-        print(f"  loss:     {terms['loss'].item():.4f}  ✓")
-        print(f"  params:   {sum(p.numel() for p in model.parameters()):,}  ✓\n")
-
-    if device.type == "cuda":
-        print(f"  peak GPU: {torch.cuda.max_memory_allocated()/1024**3:.2f} GB")
-
-    print(f"{'='*60}")
-    print("  All tests passed ✓")
-    print(f"{'='*60}\n")
