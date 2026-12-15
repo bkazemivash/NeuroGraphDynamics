@@ -21,15 +21,18 @@ pytestmark = pytest.mark.skipif(
 
 
 def _load(root):
-    """Import backbone.model / backbone.losses from a given project root."""
+    """Import the Project 1 model and losses from a given project root."""
     saved = {k: v for k, v in sys.modules.items()
              if k == "backbone" or k.startswith("backbone.")}
     for k in saved:
         del sys.modules[k]
     sys.path.insert(0, root)
     try:
-        return (importlib.import_module("backbone.model"),
-                importlib.import_module("backbone.losses"))
+        try:
+            model = importlib.import_module("backbone.model_graph_ode")
+        except ModuleNotFoundError:
+            model = importlib.import_module("backbone.model")
+        return model, importlib.import_module("backbone.losses")
     finally:
         sys.path.remove(root)
         for k in [k for k in sys.modules if k == "backbone" or k.startswith("backbone.")]:

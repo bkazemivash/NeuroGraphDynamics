@@ -3,7 +3,7 @@ import pytest
 import torch
 
 from backbone.losses import ModelLoss
-from backbone.model import BrainDynamicsModel
+from backbone.model_graph_ode import BrainDynamicsModel
 from conftest import sym_fc
 
 
