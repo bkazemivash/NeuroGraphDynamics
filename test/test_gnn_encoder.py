@@ -14,6 +14,16 @@ def test_defaults_match_paper1():
     assert enc(sym_fc(2, 3, 20, 20)).shape == (2, 3, 8)
 
 
+def test_shapes_and_gradient():
+    m = SpatialGNNEncoder(n_rois=20, z_dim=8, hidden_dim=4, n_layers=2,
+                          n_heads=2, chunk_size=8)
+    fc = sym_fc(2, 5, 20, 20).requires_grad_()
+    assert m(fc).shape == (2, 5, 8)
+    assert m(fc[0]).shape == (1, 5, 8)                       # unbatched input
+    m(fc).sum().backward()
+    assert fc.grad is not None and fc.grad.norm() > 0
+
+
 def test_corr_profile_nodes():
     enc = SpatialGNNEncoder(n_rois=20, z_dim=8, hidden_dim=4, n_layers=2,
                             n_heads=2, chunk_size=16, edge_threshold=0.2,

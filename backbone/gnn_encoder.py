@@ -5,15 +5,7 @@ Spatial GNN Encoder for Brain Dynamics Modeling
 =================================================
 Encodes dynamic functional connectivity (FC) matrices into a sequence of
 latent node embeddings.  Output is consumed by the trajectory integrators
-in diffeq_engines.py (NeuralODE / NeuralSDE).
-
-Pipeline position:
-    FC matrices (B, T, R, R)  →  SpatialGNNEncoder  →  z (B, T, z_dim)
-
-Classes:
---------
-    SpatialGNNEncoder  — GATv2-based graph encoder with gradient checkpointing,
-                         optional edge thresholding, and chunked batch processing.
+in diffeq_engines.py (NeuralODE, NeuralSDE, etc).
 
 Author: Behnam Kazemivash
 """
@@ -29,7 +21,7 @@ from torch_geometric.data import Data, Batch
 
 class SpatialGNNEncoder(nn.Module):
     """
-    GAT encoder: dynamic FC matrices → latent node embeddings.
+    GAT encoder: dynamic FC matrices -> latent node embeddings.
 
     Constructs one graph per (subject, timestep) where nodes are ROIs,
     edge weights are FC values, and node features are learnable ROI
@@ -46,11 +38,21 @@ class SpatialGNNEncoder(nn.Module):
         n_heads:         Attention heads for all-but-last layers.
         dropout:         Dropout applied inside GAT and after activations.
         edge_threshold:  If set, edges with |FC| < threshold are pruned.
-        chunk_size:      Max graphs processed per Batch.from_data_list call.
-                         Tune down if OOM during graph construction.
+        chunk_size:      Max graphs per batched GNN pass (graphs are built
+                         vectorized by _build_batch). Tune down if OOM.
+        node_features:   'embedding' (Project 1, default): learnable ROI
+                         embeddings only.
+                         'corr_profile' (Project 2): each node gets its full
+                         correlation row C_i·(t) concatenated with its ROI 
+                         embedding, linearly projected to hidden_dim.
+        return_nodes:    False (default): mean-pool nodes -> (B, T, z_dim).
+                         True: return node embeddings -> (B, T, n_rois, z_dim).
+
+    Defaults reproduce the Project 1 encoder exactly (same parameters, same
+    state_dict keys, same outputs).
 
     Forward:
-        fc_seq: (B, T, n_rois, n_rois)  or  (T, n_rois, n_rois)
+        fc_seq:  (B, T, n_rois, n_rois)  or  (T, n_rois, n_rois)
         returns: (B, T, z_dim)          — always preserves batch dimension
     """
 
@@ -64,12 +66,22 @@ class SpatialGNNEncoder(nn.Module):
         dropout: float = 0.1,
         edge_threshold: Optional[float] = None,
         chunk_size: int = 384,
+        node_features: str = "embedding",
+        return_nodes: bool = False,
     ):
         super().__init__()
+        if node_features not in ("embedding", "corr_profile"):
+            raise ValueError(f"Unknown node_features '{node_features}'")
         self.n_rois = n_rois
         self.z_dim = z_dim
         self.edge_threshold = edge_threshold
         self.chunk_size = chunk_size
+        self.node_features = node_features
+        self.return_nodes = return_nodes
+
+        if node_features == "corr_profile":
+            self.node_proj = nn.Linear(n_rois + hidden_dim, hidden_dim)
+            self.register_buffer("_offdiag", 1.0 - torch.eye(n_rois))
 
         # Learnable ROI embeddings — shared across all subjects and timepoints
         self.roi_embeddings = nn.Parameter(torch.randn(n_rois, hidden_dim))
@@ -103,12 +115,29 @@ class SpatialGNNEncoder(nn.Module):
         self.activation = nn.ELU()
 
 
-    def _build_graph(self, fc_matrix: torch.Tensor) -> Data:
+    def _node_inputs(self, fc_flat: torch.Tensor) -> Optional[torch.Tensor]:
+        """
+        Node features for 'corr_profile' mode, vectorized over graphs.
+
+        Args:
+            fc_flat: (N, n_rois, n_rois)
+        Returns:
+            (N, n_rois, hidden_dim), or None in 'embedding' mode.
+        """
+        if self.node_features == "embedding":
+            return None
+        emb = self.roi_embeddings.expand(fc_flat.shape[0], -1, -1)
+        return self.node_proj(torch.cat([fc_flat * self._offdiag, emb], dim=-1))
+
+    def _build_graph(
+        self, fc_matrix: torch.Tensor, x: Optional[torch.Tensor] = None
+    ) -> Data:
         """
         Build a PyG Data object from a single (n_rois, n_rois) FC matrix.
 
         Args:
             fc_matrix: (n_rois, n_rois)
+            x:         (n_rois, hidden_dim) node features; None = ROI embeddings
         Returns:
             PyG Data with x, edge_index, edge_attr
         """
@@ -120,8 +149,46 @@ class SpatialGNNEncoder(nn.Module):
             edge_index = edge_index[:, mask]
             edge_attr = edge_attr[mask]
 
-        return Data(x=self.roi_embeddings, edge_index=edge_index, edge_attr=edge_attr)
+        x = self.roi_embeddings if x is None else x
+        return Data(x=x, edge_index=edge_index, edge_attr=edge_attr)
 
+
+    def _build_batch(
+        self, fc_chunk: torch.Tensor, x_nodes: Optional[torch.Tensor] = None
+    ) -> Data:
+        """
+        Vectorized equivalent of Batch.from_data_list over _build_graph.
+
+        Builds the disjoint union of N graphs directly with tensor ops on
+        the input device: same node order, same edge order (graph by graph,
+        cached edge order, threshold mask), same batch vector.
+
+        Args:
+            fc_chunk: (N, n_rois, n_rois)
+            x_nodes:  (N, n_rois, hidden_dim) or None (ROI embeddings)
+        Returns:
+            Data with x (N*R, ·), edge_index (2, E), edge_attr (E, 1), batch (N*R,)
+        """
+        N, R   = fc_chunk.shape[0], self.n_rois
+        device = fc_chunk.device
+        src, dst = self._edge_cache                              # (E0,)
+        attr = fc_chunk[:, src, dst]                             # (N, E0)
+
+        offset = (torch.arange(N, device=device) * R).unsqueeze(1)
+        src_b, dst_b = src.unsqueeze(0) + offset, dst.unsqueeze(0) + offset
+        if self.edge_threshold is not None:
+            keep = attr.abs() >= self.edge_threshold             # (N, E0)
+            src_b, dst_b, attr = src_b[keep], dst_b[keep], attr[keep]
+        else:
+            src_b, dst_b, attr = src_b.reshape(-1), dst_b.reshape(-1), attr.reshape(-1)
+
+        if x_nodes is None:
+            x = self.roi_embeddings.repeat(N, 1)                 # (N*R, h)
+        else:
+            x = x_nodes.reshape(N * R, -1)
+        batch = torch.arange(N, device=device).repeat_interleave(R)
+        return Data(x=x, edge_index=torch.stack([src_b, dst_b]),
+                    edge_attr=attr.unsqueeze(1), batch=batch)
 
     def _layer_forward(
         self,
@@ -143,7 +210,8 @@ class SpatialGNNEncoder(nn.Module):
         Run all GNN layers on a batched PyG graph, return pooled node embeddings.
 
         Returns:
-            (n_graphs, z_dim)
+            (n_graphs, z_dim), or (n_graphs * n_rois, z_dim) node embeddings
+            when return_nodes is True
         """
         x          = batch_data.x
         edge_index = batch_data.edge_index
@@ -158,6 +226,8 @@ class SpatialGNNEncoder(nn.Module):
                 use_reentrant=False,
             )
 
+        if self.return_nodes:
+            return x                        # (n_graphs * n_rois, z_dim)
         return global_mean_pool(x, batch)   # (n_graphs, z_dim)
 
 
@@ -167,7 +237,7 @@ class SpatialGNNEncoder(nn.Module):
             fc_seq: (B, T, n_rois, n_rois)  or  (T, n_rois, n_rois)
 
         Returns:
-            z: (B, T, z_dim)
+            z: (B, T, z_dim), or (B, T, n_rois, z_dim) if return_nodes
         """
         if fc_seq.ndim == 3:
             fc_seq = fc_seq.unsqueeze(0)          # (1, T, R, R)
@@ -179,52 +249,11 @@ class SpatialGNNEncoder(nn.Module):
         chunks = []
         for start in range(0, B * T, self.chunk_size):
             end       = min(start + self.chunk_size, B * T)
-            data_list = [self._build_graph(fc_flat[i]) for i in range(start, end)]
-            batch_obj = Batch.from_data_list(data_list).to(device)
+            x_nodes   = self._node_inputs(fc_flat[start:end])
+            batch_obj = self._build_batch(fc_flat[start:end].to(device), x_nodes)
             chunks.append(self._process_batch(batch_obj))
 
+        if self.return_nodes:
+            return torch.cat(chunks, dim=0).reshape(B, T, self.n_rois, self.z_dim)
         z = torch.cat(chunks, dim=0).reshape(B, T, self.z_dim)
         return z
-
-
-if __name__ == "__main__":
-    # --- Smoke tests -----------------------------------    
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"\n{'='*60}")
-    print(f" 🚨 gnn_encoder.py  —  smoke tests  ({device})")
-    print(f"{'='*60}\n")
-
-    B, T, R = 4, 20, 100
-
-    print("[ SpatialGNNEncoder — batched input (B,T,R,R) ]")
-    model = SpatialGNNEncoder(n_rois=R, z_dim=128, chunk_size=64).to(device)
-    fc = torch.randn(B, T, R, R, device=device)
-    z  = model(fc)
-    assert z.shape == (B, T, 128), f"Expected ({B},{T},128), got {z.shape}"
-    print(f"  ({B},{T},{R},{R}) -> {z.shape}  ✓")
-
-    print("[ SpatialGNNEncoder — unbatched input (T,R,R) ]")
-    fc_single = torch.randn(T, R, R, device=device)
-    z_single  = model(fc_single)
-    assert z_single.shape == (1, T, 128)
-    print(f"  ({T},{R},{R}) -> {z_single.shape}  ✓")
-
-    print("[ SpatialGNNEncoder — edge thresholding ]")
-    model_thresh = SpatialGNNEncoder(n_rois=R, 
-                                     z_dim=128, 
-                                     edge_threshold=0.3).to(device)
-    z_thresh = model_thresh(fc)
-    assert z_thresh.shape == (B, T, 128)
-    print(f"  threshold=0.3  output: {z_thresh.shape}  ✓")
-
-    print("[ SpatialGNNEncoder — gradient flow ]")
-    fc_g = torch.randn(B, T, R, R, device=device, requires_grad=True)
-    model(fc_g).sum().backward()
-    assert fc_g.grad is not None and fc_g.grad.norm() > 0
-    print(f"  grad_norm: {fc_g.grad.norm().item():.4f}  ✓")
-
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"\n  Parameters: {n_params:,}  ✓")
-    print(f"\n{'='*60}")
-    print("  All tests passed ✓")
-    print(f"{'='*60}\n")
