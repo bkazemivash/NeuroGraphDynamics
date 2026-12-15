@@ -40,7 +40,7 @@ import torch.nn.functional as F
 import torch.distributed as dist
 from torch.distributed.nn.functional import all_gather as dist_all_gather
 
-from .model import ModelOutput
+from .model_graph_ode import ModelOutput
 
 
 class ModelLoss(nn.Module):

@@ -17,7 +17,7 @@ Pipeline:
         → MLP classifier                logits  (B, n_classes)
 
     TrajectoryFeatureExtractor state stream uses phase decomposition
-    (early / mid / late) + variance — 4×D inputs vs previous 3×D.
+    (early / mid / late) + variance — 4xD inputs vs previous 3xD.
 
 The only difference between scenario 1 and 2 is the trajectory
 integrator — all other blocks are identical. This makes cross-scenario
@@ -124,7 +124,7 @@ class TrajectoryFeatureExtractor(nn.Module):
     │ displacement    │ ‖z(T)-z(0)‖            net drift over the trial     │
     │ tortuosity      │ path_length/(disp+ε)   winding vs. direct path      │
     │ mean_speed      │ path_length / T        avg rate of state change     │
-    │ mean_curvature  │ mean ‖Δz‖              avg step size                │
+    │ mean_curvature  │ mean ‖Δt̂‖              avg directional change rate  │
     │ mean_accel      │ mean ‖Δ²z‖             avg velocity change          │
     │ peak_excursion  │ max_t ‖z(t)-z̄‖         max transient departure      │
     │ temporal_asym   │ speed_1st - speed_2nd  acceleration vs deceleration │
@@ -148,7 +148,8 @@ class TrajectoryFeatureExtractor(nn.Module):
         out_dim:    Output dimension (= classifier input dim).
         hidden_dim: Hidden width for the state MLP stream.
         depth:      Depth of the state MLP stream (>=1).
-        eps:        Numerical stability for tortuosity (default: 1e-6).
+        eps:        Numerical stability for tortuosity and unit tangent
+                    normalisation (default: 1e-6).
     """
 
     N_SCALARS = 8
@@ -162,8 +163,8 @@ class TrajectoryFeatureExtractor(nn.Module):
         eps: float = 1e-6,
     ):
         super().__init__()
-        self.eps    = eps
-        self.z_dim  = z_dim
+        self.eps     = eps
+        self.z_dim   = z_dim
         self.out_dim = out_dim
 
         # Scalar stream: pure linear projection without any activation
@@ -185,11 +186,20 @@ class TrajectoryFeatureExtractor(nn.Module):
         B, T, D = z_traj.shape
         half    = T // 2
 
-        # --- Velocity and acceleration ----------------------------
-        delta       = z_traj[:, 1:] - z_traj[:, :-1]       # (B, T-1, D)
-        step_norms  = delta.norm(dim=-1)                   # (B, T-1)
-        delta2      = delta[:, 1:] - delta[:, :-1]         # (B, T-2, D)
-        accel_norms = delta2.norm(dim=-1)                  # (B, T-2)
+        # --- Velocity, unit tangent, and acceleration -------------
+        delta        = z_traj[:, 1:] - z_traj[:, :-1]          # (B, T-1, D)
+        step_norms   = delta.norm(dim=-1, keepdim=True)        # (B, T-1, 1)
+        unit_tangent = delta / (step_norms + self.eps)         # (B, T-1, D)
+        step_norms   = step_norms.squeeze(-1)                  # (B, T-1)
+
+        delta2       = delta[:, 1:] - delta[:, :-1]            # (B, T-2, D)
+        accel_norms  = delta2.norm(dim=-1)                     # (B, T-2)
+
+        # mean rate of change of unit tangent direction.
+        # Measures how sharply the trajectory turns, independent of speed.
+        tangent_delta = unit_tangent[:, 1:] - unit_tangent[:, :-1]  # (B, T-2, D)
+        mean_curv     = tangent_delta.norm(dim=-1).mean(            # (B, 1)
+                            dim=-1, keepdim=True)
 
         # --- 8 scalar features -----------------------------------
         path_length    = step_norms.sum(dim=-1, keepdim=True)            # (B,1)
@@ -197,7 +207,6 @@ class TrajectoryFeatureExtractor(nn.Module):
                              dim=-1, keepdim=True)                       # (B,1)
         tortuosity     = path_length / (displacement + self.eps)         # (B,1)
         mean_speed     = path_length / T                                 # (B,1)
-        mean_curv      = step_norms.mean(dim=-1, keepdim=True)           # (B,1)
         mean_accel     = accel_norms.mean(dim=-1, keepdim=True)          # (B,1)
 
         mean_state_kd  = z_traj.mean(dim=1, keepdim=True)              # (B,1,D)
@@ -375,7 +384,6 @@ class BrainDynamicsModel(nn.Module):
         )
 
         # Contrastive projection head: GNN pool → (B, D//2)
-        # Used only for optional L_con supervision — not fed to classifier.
         self.con_projector = nn.Sequential(
             nn.Linear(z_dim, z_dim),
             nn.ReLU(),
@@ -417,8 +425,11 @@ class BrainDynamicsModel(nn.Module):
             z_traj = self.integrator(z0, T=T)                   # (B, T, D)
         else:  # sde
             paths     = self.integrator(z0, T=T)                # (S, B, T, D)
+            if paths.dim() == 3:                                # n_samples=1 → (B, T, D)
+                paths = paths.unsqueeze(0)
             z_traj    = paths.mean(dim=0)                       # (B, T, D)
-            diffusion = paths.std(dim=0)                        # (B, T, D)
+            # std over a single sample is undefined → no diffusion term
+            diffusion = paths.std(dim=0) if paths.shape[0] > 1 else None
 
         # Trajectory features from ODE path
         z_pool = self.feat_extractor(z_traj)                    # (B, D)
