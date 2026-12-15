@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Age within each cohort, for one or more trained runs.
+Aging analysis within each cohort, for one or more trained runs.
 
 A. From saved predictions (predictions.npz of evaluate_network_dyn.py):
    - accuracy per age bin, with bootstrap 95% CIs;
@@ -11,7 +11,6 @@ B. Age-input sweep: the model's age input is set to fixed values for every input
    condition's decision uses the age input.
 
 Within-cohort measures only, so nothing depends on likelihood calibration across cohorts.
-
 """
 from __future__ import annotations
 
