@@ -1,0 +1,18 @@
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1+cu121
+torch_geometric==2.7.0
+torchdiffeq==0.2.5
+torchsde==0.2.6
+numpy==2.3.3
+scipy==1.16.3
+pandas==2.3.3
+pyarrow==22.0.0
+scikit-learn==1.7.2
+statsmodels>=0.14
+omegaconf==2.3.0
+matplotlib==3.10.7
+nilearn==0.12.1
+umap-learn==0.5.11
+hmmlearn==0.3.3
+psutil==7.0.0
+pytest==9.2.0
