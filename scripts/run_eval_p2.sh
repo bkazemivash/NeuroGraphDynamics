@@ -1,6 +1,6 @@
 #!/bin/bash
 # =============================================================================
-# run_eval_p2.sh — SLURM job: full project 2 analysis chain for one checkpoint
+# run_eval_p2.sh — Full project 2 analysis chain for one checkpoint
 # =============================================================================
 #SBATCH -J P2_eval
 #SBATCH -N 1
