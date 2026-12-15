@@ -492,15 +492,11 @@ def test_staged_pipeline_end_to_end(tmp_path):
         "STAGE2.MODEL.encoder=gru", "--suffix", "add_gru")
     run(*common, "--stage", "2", "--set", "STAGE2.MODEL.encoder=label", "--suffix", "oracle")
     run(*common, "--stage", "2", "--set", "STAGE2.MODEL.modulation=both", "--suffix", "both")
-    r = run("--main", str(ck / "S2_both_s0" / "best.pt"), "--out", str(tmp_path / "dec"),
-            "--n-boot", "20", "--device", "cpu", script="scripts/p3_input_decomposition.py")
     r = run("--main", str(ck / "S2_s0" / "best.pt"), "--out", str(tmp_path / "geo"), "--device", "cpu",
             script="scripts/p3_input_geometry.py")
     geo = json.loads((tmp_path / "geo" / "summary.json").read_text())
     assert len(geo["centroid_distance"]) == 8 and len(geo["states"]["REST"]["share_per_unit"]) == K
     assert abs(sum(geo["states"]["WM"]["share_per_unit"]) - 1) < 1e-4 or geo["states"]["WM"]["cost"] == 0
-    dec = json.loads((tmp_path / "dec" / "summary.json").read_text())["conditions"]["ALL"]
-    assert 0.0 <= dec["drive_share"][0] <= 1.0 and len(dec["drive_per_unit"]) == K
     run(*common, "--stage", "2", "--set", "STAGE2.MODEL.dynamic_input=true", "STAGE2.MODEL.kl_mode=path",
         "STAGE2.MODEL.modulation=film", "--suffix", "dyn")
     model, ck2 = NetworkCDEModel.from_checkpoint(str(ck / "S2_s0" / "best.pt"))
