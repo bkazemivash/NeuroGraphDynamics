@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-Interpretation of the Inferred Inputs for Project 3
-=========================================================
-For a trained Stage 2 model, on held-out runs, this summarizes each segment's 
-inferred input. It reports the distances between state centroids (Mahalanobis), 
-PCA coordinates of all segments, each network's share of the input's effect on 
-the drift, and the deviation maps. The paper uses the distances between states 
-and the deviation maps. The other outputs are written for reference only.
+Paper 3 input geometry and network deviation maps
+=================================================
+For a trained Stage 2 model, this summarizes each segment's inferred input.
+It reports the distances between state centroids (Mahalanobis), PCA coordinates
+of all segments, each network's share of the input's effect on the drift, and
+deviation maps (each state's share minus the mean over states).
 
 Usage:
     python scripts/p3_input_geometry.py --main $NGD_CKPT_DIR/P3_S2_YA_onALL_add_s0/best.pt
@@ -96,6 +95,19 @@ def main(args):
         print(f"{name:<12}{from_zero[c]:>9.2f}{f'{names[near]} ({dist[c, near]:.2f})':>22}"
               f"{g['cost']:>8.3f}{g['complexity']:>8.3f}{g['complexity_change_from_rest']:>+8.3f}   "
               + ", ".join(f"{units[k]} {share[k]:.0%}" for k in top))
+
+    # deviation maps: each state's network shares minus the mean over states
+    S = np.array([summary["states"][n]["share_per_unit"] for n in names])
+    dev = S - S.mean(0)
+    print("\nDeviation maps (share − mean over states)")
+    for c, name in enumerate(names):
+        summary["states"][name]["deviation_per_unit"] = dev[c].tolist()
+        o = np.argsort(dev[c])
+        print(f"{name:<12}higher: " + ", ".join(f"{units[k]} {dev[c, k]:+.3f}" for k in o[::-1][:3])
+              + "   lower: " + ", ".join(f"{units[k]} {dev[c, k]:+.3f}" for k in o[:2]))
+    iu = np.triu_indices(C, 1)
+    k = int(np.argmax(dist[iu]))
+    print(f"\nLargest centroid distance: {names[iu[0][k]]}–{names[iu[1][k]]} ({dist[iu][k]:.2f})")
 
     out_dir = args.out or os.path.join(os.path.dirname(os.path.abspath(args.main)), f"geometry_{args.split}")
     os.makedirs(out_dir, exist_ok=True)
