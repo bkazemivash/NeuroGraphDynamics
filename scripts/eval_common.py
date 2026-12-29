@@ -21,7 +21,10 @@ from torch.utils.data import Dataset
 
 
 def cohort_predictions(logits, labels, cohorts, cohort_classes):
-    """Predictions restricted to each sample's own cohort classes."""
+    """
+    Predictions restricted to each sample's own cohort classes.
+    Returns global predictions and global probabilities (zero outside cohort).
+    """
     probs = np.zeros_like(logits, dtype=np.float64)
     pred  = np.zeros_like(labels)
     for c, cls in enumerate(cohort_classes):
@@ -102,19 +105,22 @@ class TimingShiftDataset(Dataset):
         return os.path.join(self.base.root_dir, path) if self.base.root_dir else path
 
     def stored_windows(self, idx: int) -> int:
-        """Windows in the stored run when it is on the common grid, else 0."""
+        """Windows in the stored run, at the cohort's own TR."""
+        return int(np.load(self._path(idx), mmap_mode="r").shape[0])
+
+    def native_windows(self, idx: int) -> int:
+        """Stored windows needed for one sequence."""
         b      = self.base
         cohort = b.cohorts[int(b.data.iloc[idx]["Cohort"])]
-        if b.tr_common is not None and not abs(b._cohort_tr(cohort) - b.tr_common) < 1e-9:
-            return 0
-        return int(np.load(self._path(idx), mmap_mode="r").shape[0])
+        n_read = b._n_read.get(cohort)
+        return self.L if n_read is None else n_read
 
     def room(self, idx: int) -> int:
         """Largest start offset available to this mode."""
         if self.mode == "grid":
             return self.base.max_timepoints - self.L
         if self.mode == "start":
-            return max(self.stored_windows(idx) - self.L, 0)
+            return max(self.stored_windows(idx) - self.native_windows(idx), 0)
         return self.L - 1
 
     def __getitem__(self, idx: int):
@@ -125,12 +131,6 @@ class TimingShiftDataset(Dataset):
             s0  = int(rng.integers(0, self.room(idx) + 1))
             dfc = self.base.grid_sequence(idx)[s0:s0 + L]
         else:
-            r = self.room(idx)
-            if r > 0:
-                s0  = int(rng.integers(0, r + 1))
-                dfc = np.array(np.load(self._path(idx), mmap_mode="r")[s0:s0 + L])
-                if self.base.transform:
-                    dfc = self.base.transform(dfc)
-            else:
-                dfc = self.base.grid_sequence(idx)[:L]
+            s0  = int(rng.integers(0, self.room(idx) + 1))
+            dfc = self.base.grid_sequence(idx, start=s0)[:L]
         return self.base.make_item(idx, dfc)
